@@ -151,3 +151,6 @@ function initSettings() {
   });
 }
 
+
+// Initialise settings independently of the task-list rendering script.
+initSettings();
