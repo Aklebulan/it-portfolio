@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: steady-tasks-web
+    runtime: python
+    plan: free
+    buildCommand: python -m compileall -q app.py
+    startCommand: python app.py
+    healthCheckPath: /api/config
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
