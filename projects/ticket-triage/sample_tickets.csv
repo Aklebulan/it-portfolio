@@ -1,0 +1,5 @@
+ticket_id,summary,impact,urgency
+T-001,Password reset for one user,1,1
+T-002,Shared printer unavailable,2,2
+T-003,Team unable to access files,2,3
+T-004,Organisation cannot access network,3,3
