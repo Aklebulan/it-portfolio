@@ -7,6 +7,7 @@ A starter portfolio for IT support, help desk, data entry and website support. T
 - `index.html`: mobile-friendly portfolio with interactive support-ticket triage and equipment inventory, a troubleshooting guide, and a fictional business landing page.
 - `projects/asset-audit/`: a Python CSV inventory checker and fictional sample data.
 - `projects/ticket-triage/`: a Python help-desk triage demonstration and fictional sample data.
+- [`projects/steady-tasks/`](projects/steady-tasks/): a Python and SQLite to-do web app with task timing, deadlines, and [detailed code documentation](projects/steady-tasks/DOCUMENTATION.md). It runs locally, not on GitHub Pages.
 
 The portfolio works without installing Python. The Python projects need Python 3 and use only its standard library. All data is fictional; avoid uploading private customer data.
 
