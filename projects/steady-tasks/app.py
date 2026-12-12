@@ -106,7 +106,7 @@ class Handler(BaseHTTPRequestHandler):
             with sqlite3.connect(DB_PATH) as db:
                 rows = db.execute('SELECT id,title,created_at,deadline,completed_at FROM tasks ORDER BY id DESC').fetchall()
             return self.json_response(200, {'tasks': [row_dict(r) for r in rows]})
-        assets = {'/': ('index.html', 'text/html; charset=utf-8'), '/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8')}
+        assets = {'/': ('index.html', 'text/html; charset=utf-8'), '/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8'), '/style-settings.css': ('style-settings.css', 'text/css; charset=utf-8'), '/style-trophies.css': ('style-trophies.css', 'text/css; charset=utf-8'), '/app-settings.js': ('app-settings.js', 'text/javascript; charset=utf-8'), '/app-render.js': ('app-render.js', 'text/javascript; charset=utf-8')}
         if path not in assets:
             return self.json_response(404, {'error': 'Not found.'})
         filename, mime = assets[path]
