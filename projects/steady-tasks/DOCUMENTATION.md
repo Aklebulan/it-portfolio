@@ -60,7 +60,7 @@ Create example:
 { "title": "Practise Python", "deadline": "2030-01-01T15:00:00Z" }
 ```
 
-A completion update is `{ "completed": true }` or `{ "completed": false }`. An edit must supply both fields, for example `{ "title": "Practise networking", "deadline": "2030-01-02T15:00:00Z" }`. A DELETE request carries an empty JSON object `{}`. The server accepts titles of 1–120 characters after trimming. Input validation failures return 400 and a JSON `error` message; unknown endpoints or task IDs return 404. The request body is limited to 10,000 bytes. Unexpected server failures are not guaranteed to return a JSON body.
+A completion update is `{ "completed": true }` or `{ "completed": false }`. An edit must supply both fields, for example `{ "title": "Practise networking", "deadline": "2030-01-02T15:00:00Z" }`. A DELETE request carries an empty JSON object `{}`. The server accepts titles of 1–120 characters after trimming. Input validation failures return 400 and a JSON `error` message. Unknown endpoints or task IDs return 404; DELETE for a missing task returns `{ "deleted": false }`. The request body is limited to 10,000 bytes. Unexpected server failures are not guaranteed to return a JSON body.
 
 ### Record example
 
