@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7f1">
+  <title>Steady Tasks</title>
+  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style-settings.css?v=2">
+  <link rel="stylesheet" href="style-trophies.css?v=2">
+  <link rel="stylesheet" href="auth.css?v=1">
+  <script src="app-auth.js?v=1" defer></script>
+  <script src="app.js?v=2" defer></script>
+  <script src="app-settings.js?v=2" defer></script>
+  <script src="app-render.js?v=2" defer></script>
+</head>
+<body>
+  <aside id="settings-panel" class="settings-panel" aria-labelledby="settings-title" hidden>
+    <div class="settings-head">
+      <div><p class="eyebrow">Make it yours</p><h2 id="settings-title">Settings</h2></div>
+      <button id="settings-close" class="icon-button" type="button" aria-label="Close settings">×</button>
+    </div>
+    <section class="setting-group" aria-labelledby="appearance-title">
+      <h3 id="appearance-title">Appearance</h3>
+      <p class="setting-help">Switch between a soft light and a futuristic dark look.</p>
+      <button id="theme-toggle" class="theme-toggle" type="button" aria-pressed="false" aria-label="Toggle dark theme">
+        <span class="theme-switch" aria-hidden="true"><span></span></span>
+        <span class="theme-toggle-copy"><strong>Dark mode</strong><small>Light / dark</small></span>
+      </button>
+    </section>
+    <section class="setting-group" aria-labelledby="background-title">
+      <h3 id="background-title">Background image</h3>
+      <p class="setting-help">Choose an image from this device. It stays local.</p>
+      <label class="file-picker" for="background-file">Choose an image</label>
+      <input id="background-file" class="visually-hidden" type="file" accept="image/*" aria-label="Choose a background image from this device">
+      <button id="background-clear" class="text-button" type="button">Remove background</button>
+    </section>
+    <section class="setting-group" aria-labelledby="sound-title">
+      <h3 id="sound-title">Sound &amp; music</h3>
+      <label class="check-row" for="tone-enabled"><input id="tone-enabled" type="checkbox"><span><strong>Enable task sounds</strong><small>Optional completion tone</small></span></label>
+      <label class="field music-field" for="music-url"><span>Music reward link</span><input id="music-url" type="url" inputmode="url" placeholder="Spotify, SoundCloud or Audiomack URL" autocomplete="url"></label>
+      <p class="setting-help">Saved locally. Internet is needed; music starts when you press its link.</p>
+      <div class="music-actions"><button id="music-save" class="secondary-button" type="button">Save link</button><button id="music-clear" class="text-button" type="button">Clear</button></div>
+    </section>
+    <p id="settings-message" class="settings-message" role="status" aria-live="polite"></p>
+  </aside>
+
+  <div class="shell">
+    <p id="launch-warning" class="launch-warning" role="alert" hidden>Opened as a file: tasks cannot be saved this way. Start the app with python3 app.py, then open the local address shown in the terminal.</p>
+    <noscript><p class="launch-warning">JavaScript is disabled. Enable JavaScript for Steady Tasks to work.</p></noscript>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">✓</span><span>Steady <b>Tasks</b></span></div>
+      <div class="topbar-actions"><span id="account-label" class="account-label"></span><button id="settings-open" class="settings-open" type="button" aria-label="Settings" title="Settings" aria-controls="settings-panel" aria-expanded="false" hidden><svg class="settings-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12.22 2h-.44a2 2 0 0 0-2 1.72l-.1.7a2 2 0 0 1-1.01 1.4l-.6.35a2 2 0 0 1-1.72.16l-.65-.26a2 2 0 0 0-2.53.89l-.22.38a2 2 0 0 0 .53 2.62l.55.42a2 2 0 0 1 .77 1.56v.7a2 2 0 0 1-.77 1.56l-.55.42a2 2 0 0 0-.53 2.62l.22.38a2 2 0 0 0 2.53.89l.65-.26a2 2 0 0 1 1.72.16l.6.35a2 2 0 0 1 1.01 1.4l.1.7a2 2 0 0 0 2 1.72h.44a2 2 0 0 0 2-1.72l.1-.7a2 2 0 0 1 1.01-1.4l.6-.35a2 2 0 0 1 1.72-.16l.65.26a2 2 0 0 0 2.53-.89l.22-.38a2 2 0 0 0-.53-2.62l-.55-.42a2 2 0 0 1-.77-1.56v-.7a2 2 0 0 1 .77-1.56l.55-.42a2 2 0 0 0 .53-2.62l-.22-.38a2 2 0 0 0-2.53-.89l-.65.26a2 2 0 0 1-1.72-.16l-.6-.35a2 2 0 0 1-1.01-1.4l-.1-.7a2 2 0 0 0-2-1.72z"/><circle cx="12" cy="12" r="3"/></svg></button><button id="sign-out" class="secondary-button sign-out" type="button" hidden>Sign out</button></div>
+    </header>
+    <section id="auth-gate" class="auth-gate panel" aria-labelledby="auth-heading" hidden>
+      <p class="eyebrow">Your private workspace</p>
+      <h1 id="auth-heading">Welcome back</h1>
+      <p class="intro">Sign in or create an account to keep your tasks private and synced.</p>
+      <form id="auth-form" class="auth-form">
+        <label class="field" for="auth-email"><span>Email</span><input id="auth-email" type="email" autocomplete="email" maxlength="254" required></label>
+        <label class="field" for="auth-password"><span>Password</span><input id="auth-password" type="password" autocomplete="current-password" minlength="8" required></label>
+        <button id="auth-submit" class="primary" type="submit">Sign in</button>
+      </form>
+      <button id="auth-mode" class="text-button auth-mode" type="button">New here? Create an account</button>
+      <p id="auth-message" class="auth-message" role="status" aria-live="polite"></p>
+    </section>
+    <main id="app-content" hidden>
+      <section class="hero">
+        <div><p class="eyebrow">A little progress, one task at a time</p><h1>Make space for<br><em>what matters.</em></h1><p class="intro">A calm place for tasks, clear deadlines, and the time in between.</p></div>
+        <div class="today-card">
+          <span class="card-label">YOUR OVERVIEW</span>
+          <div class="overview">
+            <div><strong id="open-count">0</strong><small>to do</small></div>
+            <div><strong id="done-count">0</strong><small>completed</small></div>
+            <div class="streak-stat"><strong><span id="streak-count">0</span><span aria-hidden="true" class="streak-flame">✦</span></strong><small>day streak</small></div>
+          </div>
+          <p>Progress, not pressure.</p>
+          <p class="streak-help">Streaks count completed tasks on consecutive local days; deleting or reopening tasks can shorten one.</p>
+          <a id="music-reward" class="music-reward" href="#" target="_blank" rel="noopener noreferrer" hidden>Play your reward music <span aria-hidden="true">↗</span></a>
+        </div>
+      </section>
+      <section class="panel add-panel">
+        <div class="section-heading"><div><p class="eyebrow">A fresh start</p><h2>Add a task</h2></div></div>
+        <form id="task-form"><div class="fields"><div class="field title-field"><label for="title">What needs doing?</label><input id="title" name="title" maxlength="120" placeholder="e.g. Practise Python for 20 minutes" required></div><div class="field"><label for="deadline">Deadline</label><input id="deadline" name="deadline" type="datetime-local" required></div><button class="primary" type="submit">Add task <span aria-hidden="true">＋</span></button></div><p class="hint">The timer starts when the task is added. Times use this device’s local timezone.</p></form>
+        <p id="message" role="status" aria-live="polite" class="message"></p>
+      </section>
+      <section class="list-section">
+        <div class="list-head"><div><p class="eyebrow">Your next steps</p><h2>Task list</h2></div><div class="filters" role="group" aria-label="Filter tasks"><button type="button" class="filter active" data-filter="all" aria-pressed="true">All</button><button type="button" class="filter" data-filter="open" aria-pressed="false">To do</button><button type="button" class="filter" data-filter="done" aria-pressed="false">Done</button></div></div>
+        <div class="search-row"><label for="search" class="visually-hidden">Search tasks</label><input type="search" id="search" placeholder="Search tasks" autocomplete="off"><label for="sort" class="visually-hidden">Sort tasks</label><select id="sort"><option value="deadline">Nearest deadline</option><option value="newest">Newest first</option></select></div>
+        <div id="task-list" class="task-list" aria-live="polite"></div>
+        <div id="empty" class="empty" hidden><span aria-hidden="true">✓</span><h3>A clear space.</h3><p>No tasks match this view. Add one when ready.</p></div>
+      </section>
+      <section id="trophy-section" class="panel trophy-panel" aria-labelledby="trophy-heading" hidden>
+        <div class="trophy-heading">
+          <div><p class="eyebrow">Consistency, celebrated</p><h2 id="trophy-heading">Your streak trophies</h2></div>
+          <span class="trophy-kicker">Small steps count</span>
+        </div>
+        <p class="trophy-goal">Complete at least one task on 3 consecutive local days to earn your first streak trophy.</p>
+        <p class="trophy-intro">Choose your effort rating honestly: it sets the coin size, not whether your streak counts.</p>
+        <div class="trophy-content">
+          <div class="trophy-current" aria-live="polite">
+            <div id="trophy-coin" class="coin coin--white coin--small" aria-hidden="true"><span>✦</span></div>
+            <div class="trophy-current-copy">
+              <p class="trophy-overline">CURRENT TROPHY</p>
+              <h3 id="trophy-name">White · Beginning</h3>
+              <p id="trophy-description">Your first completed task marks the beginning. Streak trophies start at 3 consecutive days.</p>
+            </div>
+          </div>
+          <div class="trophy-details">
+            <label class="field trophy-effort-field" for="trophy-goal">
+              <span>Your goal</span>
+              <input id="trophy-goal" class="trophy-select" type="text" maxlength="120" placeholder="What are you working toward?">
+            </label>
+            <label class="field trophy-effort-field" for="trophy-effort">
+              <span>How much effort did you put in?</span>
+              <select id="trophy-effort" class="trophy-select">
+                <option value="1">1 — light effort</option>
+                <option value="2">2 — steady effort</option>
+                <option value="3">3 — solid effort</option>
+                <option value="4">4 — substantial effort</option>
+                <option value="5">5 — all-in effort</option>
+              </select>
+            </label>
+            <p class="trophy-size-note">Effort 1–3 earns a small coin; effort 4–5 earns a large coin. This is self-assessed, not verified.</p>
+            <button id="trophy-save" class="secondary-button trophy-save" type="button">Save goal and effort</button>
+            <p id="trophy-message" class="trophy-message" role="status" aria-live="polite"></p>
+          </div>
+        </div>
+        <p id="trophy-next" class="trophy-next" aria-live="polite">Next: Bronze at a 3-day streak.</p>
+        <div class="trophy-milestones" aria-label="Trophy milestones">
+          <h3>Milestones</h3>
+          <ol class="milestone-list">
+            <li class="milestone milestone--white"><span class="milestone-coins" aria-hidden="true"><span class="coin coin--white coin--small">✦</span><span class="coin coin--white coin--large">✦</span></span><span><strong>White</strong><small>Beginning · first completed task</small></span></li>
+            <li class="milestone milestone--bronze"><span class="milestone-coins" aria-hidden="true"><span class="coin coin--bronze coin--small">✦</span><span class="coin coin--bronze coin--large">✦</span></span><span><strong>Bronze</strong><small>3-day streak</small></span></li>
+            <li class="milestone milestone--silver"><span class="milestone-coins" aria-hidden="true"><span class="coin coin--silver coin--small">✦</span><span class="coin coin--silver coin--large">✦</span></span><span><strong>Silver</strong><small>7-day streak</small></span></li>
+            <li class="milestone milestone--gold"><span class="milestone-coins" aria-hidden="true"><span class="coin coin--gold coin--small">✦</span><span class="coin coin--gold coin--large">✦</span></span><span><strong>Gold</strong><small>14-day streak</small></span></li>
+            <li class="milestone milestone--diamond"><span class="milestone-coins" aria-hidden="true"><span class="coin coin--diamond coin--small">✦</span><span class="coin coin--diamond coin--large">✦</span></span><span><strong>Diamond</strong><small>30-day streak</small></span></li>
+            <li class="milestone milestone--opal"><span class="milestone-coins" aria-hidden="true"><span class="coin coin--opal coin--small">✦</span><span class="coin coin--opal coin--large">✦</span></span><span><strong>Opal</strong><small>60-day streak</small></span></li>
+          </ol>
+        </div>
+      </section>
+    </main>
+    <footer>Steady Tasks · Private tasks, synced with Supabase</footer>
+  </div>
+</body>
+</html>
