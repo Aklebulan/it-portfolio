@@ -71,7 +71,6 @@ function render() {
   updateTimes();
 }
 
-initSettings();
 initTrophy();
 form.addEventListener('submit', async event => {
   event.preventDefault();
