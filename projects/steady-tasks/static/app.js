@@ -7,6 +7,8 @@ const list = document.querySelector('#task-list');
 const message = document.querySelector('#message');
 const search = document.querySelector('#search');
 const sort = document.querySelector('#sort');
+const launchWarning = document.querySelector('#launch-warning');
+if (location.protocol === 'file:' && launchWarning) launchWarning.hidden = false;
 
 let tasks = [];
 let activeFilter = 'all';
