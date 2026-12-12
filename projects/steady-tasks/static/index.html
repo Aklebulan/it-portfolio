@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f7f1">
   <title>Steady Tasks</title>
-  <link rel="stylesheet" href="/style.css">
-  <link rel="stylesheet" href="/style-settings.css">
-  <link rel="stylesheet" href="/style-trophies.css">
-  <script src="/app.js" defer></script>
-  <script src="/app-settings.js" defer></script>
-  <script src="/app-render.js" defer></script>
+  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style-settings.css?v=2">
+  <link rel="stylesheet" href="style-trophies.css?v=2">
+  <script src="app.js?v=2" defer></script>
+  <script src="app-settings.js?v=2" defer></script>
+  <script src="app-render.js?v=2" defer></script>
 </head>
 <body>
   <aside id="settings-panel" class="settings-panel" aria-labelledby="settings-title" hidden>
@@ -44,9 +44,11 @@
   </aside>
 
   <div class="shell">
+    <p id="launch-warning" class="launch-warning" role="alert" hidden>Opened as a file: tasks cannot be saved this way. Start the app with python3 app.py, then open the local address shown in the terminal.</p>
+    <noscript><p class="launch-warning">JavaScript is disabled. Enable JavaScript for Steady Tasks to work.</p></noscript>
     <header class="topbar">
       <div class="brand"><span class="brand-mark" aria-hidden="true">✓</span><span>Steady <b>Tasks</b></span></div>
-      <div class="topbar-actions"><span class="local-tag">Stored on this device</span><button id="settings-open" class="settings-open" type="button" aria-controls="settings-panel" aria-expanded="false"><span aria-hidden="true">⚙</span> Settings</button></div>
+      <div class="topbar-actions"><button id="settings-open" class="settings-open" type="button" aria-label="Settings" title="Settings" aria-controls="settings-panel" aria-expanded="false"><svg class="settings-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12.22 2h-.44a2 2 0 0 0-2 1.72l-.1.7a2 2 0 0 1-1.01 1.4l-.6.35a2 2 0 0 1-1.72.16l-.65-.26a2 2 0 0 0-2.53.89l-.22.38a2 2 0 0 0 .53 2.62l.55.42a2 2 0 0 1 .77 1.56v.7a2 2 0 0 1-.77 1.56l-.55.42a2 2 0 0 0-.53 2.62l.22.38a2 2 0 0 0 2.53.89l.65-.26a2 2 0 0 1 1.72.16l.6.35a2 2 0 0 1 1.01 1.4l.1.7a2 2 0 0 0 2 1.72h.44a2 2 0 0 0 2-1.72l.1-.7a2 2 0 0 1 1.01-1.4l.6-.35a2 2 0 0 1 1.72-.16l.65.26a2 2 0 0 0 2.53-.89l.22-.38a2 2 0 0 0-.53-2.62l-.55-.42a2 2 0 0 1-.77-1.56v-.7a2 2 0 0 1 .77-1.56l.55-.42a2 2 0 0 0 .53-2.62l-.22-.38a2 2 0 0 0-2.53-.89l-.65.26a2 2 0 0 1-1.72-.16l-.6-.35a2 2 0 0 1-1.01-1.4l-.1-.7a2 2 0 0 0-2-1.72z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
     </header>
     <main>
       <section class="hero">
