@@ -95,8 +95,9 @@ document.querySelectorAll('.filter').forEach(button => button.addEventListener('
 }));
 search.addEventListener('input', render);
 sort.addEventListener('change', render);
-setInterval(() => { updateTimes(); updateStreak(); }, 1000);
+setInterval(() => { updateTimes(); updateStreak(); checkDueReminders(); }, 1000);
 function clearAccountTasks() {
+  clearReminderNotices();
   tasks = [];
   rewardUnlocked = false;
   render();
