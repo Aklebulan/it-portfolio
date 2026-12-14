@@ -1,0 +1,242 @@
+import base64
+import json
+import os
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from unittest.mock import patch
+
+import app
+
+USER_ID = "123e4567-e89b-42d3-a456-426614174000"
+TOKEN = "mock-verified-token"
+PRIVATE_EMAIL = "private.member@example.test"
+
+def service_jwt():
+    segment = base64.urlsafe_b64encode(json.dumps({"role": "service_role"}).encode()).decode().rstrip("=")
+    return "eyJhbGciOiJIUzI1NiJ9." + segment + ".test-signature"
+
+
+class UsernameAuthHttpTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ["SUPABASE_URL"] = "https://username-test.supabase.co"
+        os.environ["SUPABASE_PUBLISHABLE_KEY"] = "mock-publishable-key"
+        os.environ["SUPABASE_SERVICE_ROLE_KEY"] = service_jwt()
+        cls.server = app.Server(("127.0.0.1", 0), app.Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.root = "http://127.0.0.1:%d" % cls.server.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=2)
+        for key in ("SUPABASE_URL", "SUPABASE_PUBLISHABLE_KEY", "SUPABASE_SERVICE_ROLE_KEY"):
+            os.environ.pop(key, None)
+
+    def setUp(self):
+        self.calls = []
+        self.user = {"id": USER_ID, "email": PRIVATE_EMAIL, "email_confirmed_at": "2026-12-01T00:00:00Z"}
+
+        def fake_upstream(method, url, headers, payload=None):
+            self.calls.append((method, url, dict(headers), payload))
+            if url.endswith("/auth/v1/user"):
+                return 200, self.user
+            if "/rest/v1/account_usernames?select=username" in url:
+                return 200, []
+            if url.endswith("/rest/v1/rpc/claim_account_username"):
+                return 200, "Trent_One"
+            if "/rest/v1/account_usernames?select=user_id" in url:
+                return (200, [{"user_id": USER_ID}]) if "username_key=eq.trent_one" in url else (200, [])
+            if url.endswith("/auth/v1/admin/users/" + USER_ID):
+                return 200, {"user": self.user}
+            if url.endswith("/auth/v1/admin/users/" + app.UNKNOWN_USERNAME_USER_ID):
+                return 404, {}
+            if "/auth/v1/token?grant_type=password" in url:
+                if payload == {"email": PRIVATE_EMAIL, "password": "correct horse"}:
+                    return 200, {"access_token": "jwt-with-email-claim-opaque-here", "refresh_token": "refresh", "user": {"id": USER_ID, "email": PRIVATE_EMAIL}}
+                return 400, {"message": "invalid credentials"}
+            raise AssertionError("Unexpected upstream: %s %s" % (method, url))
+
+        self.distributed_limiter = app.distributed_login_rate_limited
+        self.patch = patch("app.upstream", side_effect=fake_upstream)
+        self.mock = self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.rate_limit_patch = patch("app.distributed_login_rate_limited", return_value=False)
+        self.rate_limit_mock = self.rate_limit_patch.start()
+        self.addCleanup(self.rate_limit_patch.stop)
+        # These endpoint tests isolate the verified-only auth contract. The
+        # readiness prerequisite matrix is covered separately in
+        # test_username_readiness.py.
+        self.feature_patch = patch("app.username_feature_config", return_value=(
+            "https://username-test.supabase.co", "mock-publishable-key", service_jwt()))
+        self.feature_mock = self.feature_patch.start()
+        self.addCleanup(self.feature_patch.stop)
+
+    def request(self, path, method="GET", body=None, token=TOKEN, extra_headers=None):
+        headers = {}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        headers.update(extra_headers or {})
+        req = urllib.request.Request(self.root + path, data=None if body is None else json.dumps(body).encode(), headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=3) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    def test_username_status_requires_verified_session_and_reports_legacy_accounts(self):
+        status, data = self.request("/api/auth/username")
+        self.assertEqual((status, data), (200, {"username": None}))
+        self.assertEqual(self.calls[0][2]["Authorization"], "Bearer " + TOKEN)
+        self.assertIn("user_id=eq." + USER_ID, self.calls[1][1])
+        self.calls.clear()
+        self.user = {"id": USER_ID, "email": PRIVATE_EMAIL, "email_confirmed_at": None}
+        status, data = self.request("/api/auth/username")
+        self.assertEqual(status, 403)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_claim_uses_authenticated_rpc_and_never_accepts_client_identity(self):
+        status, data = self.request("/api/auth/username", "POST", {"username": "Trent_One", "user_id": "attacker"})
+        self.assertEqual((status, data), (200, {"username": "Trent_One"}))
+        rpc = self.calls[-1]
+        self.assertTrue(rpc[1].endswith("/rest/v1/rpc/claim_account_username"))
+        self.assertEqual(rpc[3], {"requested_username": "Trent_One"})
+        self.assertEqual(rpc[2]["Authorization"], "Bearer " + TOKEN)
+        self.assertEqual(self.request("/api/auth/username", "POST", {"username": "bad name"})[0], 400)
+
+    def test_username_login_proxies_verified_admin_resolution_and_redacts_email_field(self):
+        status, data = self.request("/api/auth/username-login", "POST", {"username": "tReNt_One", "password": "correct horse"}, token=None)
+        self.assertEqual(status, 200)
+        self.assertNotIn(PRIVATE_EMAIL, json.dumps(data))
+        self.assertNotIn("email", data.get("user", {}))
+        self.assertEqual(data["user"]["id"], USER_ID)
+        self.assertEqual(len(self.calls), 3)
+        self.assertIn("username_key=eq.trent_one", self.calls[0][1])
+        self.assertEqual(self.calls[0][2]["Authorization"], "Bearer " + service_jwt())
+        self.assertIn("/auth/v1/admin/users/" + USER_ID, self.calls[1][1])
+        self.assertEqual(self.calls[2][3], {"email": PRIVATE_EMAIL, "password": "correct horse"})
+        self.assertEqual(self.calls[2][2]["apikey"], "mock-publishable-key")
+
+    def test_username_login_fails_closed_without_service_secret(self):
+        with patch.dict(os.environ, {"SUPABASE_SERVICE_ROLE_KEY": "", "SUPABASE_SECRET_KEY": ""}):
+            with patch("app.username_feature_config", side_effect=app.ApiError(503, "Username sign-in is not configured yet.")):
+                status, data = self.request("/api/auth/username-login", "POST", {"username": "trent_1", "password": "pw"}, token=None)
+        self.assertEqual(status, 503)
+        self.assertNotIn(PRIVATE_EMAIL, json.dumps(data))
+        self.assertEqual(self.calls, [])
+
+    def test_admin_lookup_failure_fails_closed_and_never_attempts_password_grant(self):
+        self.mock.side_effect = [(200, [{"user_id": USER_ID}]), (503, {})]
+        status, _ = self.request("/api/auth/username-login", "POST", {"username": "trent_1", "password": "pw"}, token=None)
+        self.assertEqual(status, 503)
+        self.assertEqual(self.mock.call_count, 2)
+        last_url = self.mock.call_args_list[-1].args[1]
+        self.assertNotIn("/auth/v1/token?grant_type=password", last_url)
+
+    def test_username_login_uses_shared_limiter_and_same_generic_failure_path_for_unknown_names(self):
+        status, data = self.request("/api/auth/username-login", "POST", {"username": "tReNt_One", "password": "wrong"}, token=None, extra_headers={"X-Forwarded-For": "203.0.113.70"})
+        self.assertEqual(status, 401)
+        self.assertEqual(data["error"], "That username and password were not accepted.")
+        known_calls = list(self.calls)
+        self.assertEqual(len(known_calls), 3)
+        self.assertEqual(known_calls[-1][3], {"email": PRIVATE_EMAIL, "password": "wrong"})
+        self.rate_limit_mock.assert_called_once_with("tReNt_One")
+
+        self.calls.clear()
+        started = time.monotonic()
+        status, data = self.request("/api/auth/username-login", "POST", {"username": "NoName", "password": "wrong"}, token=None)
+        elapsed = time.monotonic() - started
+        self.assertEqual(status, 401)
+        self.assertEqual(data["error"], "That username and password were not accepted.")
+        self.assertEqual(len(self.calls), 3)
+        self.assertTrue(self.calls[1][1].endswith("/" + app.UNKNOWN_USERNAME_USER_ID))
+        self.assertEqual(self.calls[-1][3], {"email": "noname@invalid-usernames.invalid", "password": "wrong"})
+        self.assertGreaterEqual(elapsed, app.USERNAME_FAILURE_MIN_SECONDS)
+
+    def test_unverified_username_never_uses_real_email_for_password_grant(self):
+        self.user = {"id": USER_ID, "email": PRIVATE_EMAIL, "email_confirmed_at": None, "confirmed_at": None}
+        status, _ = self.request("/api/auth/username-login", "POST", {"username": "Trent_One", "password": "pw"}, token=None)
+        self.assertEqual(status, 401)
+        self.assertEqual(self.calls[-1][3], {"email": "trent_one@invalid-usernames.invalid", "password": "pw"})
+
+    def test_username_login_fails_closed_when_distributed_limiter_is_unconfigured(self):
+        with patch.dict(os.environ, {"UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": ""}):
+            with patch("app.distributed_login_rate_limited", new=self.distributed_limiter):
+                status, _ = self.request("/api/auth/username-login", "POST", {"username": "trent_1", "password": "pw"}, token=None)
+        self.assertEqual(status, 503)
+        self.assertEqual(self.calls, [])
+
+    def test_distributed_limiter_atomically_enforces_name_and_global_buckets(self):
+        env = {"UPSTASH_REDIS_REST_URL": "https://redis.example.test", "UPSTASH_REDIS_REST_TOKEN": "redis-test-token"}
+        with patch.dict(os.environ, env):
+            with patch("app.upstream", return_value=(200, {"result": [1, 1]})) as redis_call:
+                self.assertFalse(self.distributed_limiter("Trent_One"))
+            payload = redis_call.call_args.args[3]
+            self.assertEqual(payload[0], "EVAL")
+            self.assertIn("INCR", payload[1])
+            self.assertIn("TTL", payload[1])
+            self.assertIn("EXPIRE", payload[1])
+            self.assertEqual(payload[2], "2")
+            self.assertEqual(len(payload), 6)
+            self.assertNotIn("Trent_One", json.dumps(payload))
+            self.assertEqual(payload[4], "steady:username-login:global")
+            self.assertEqual(payload[5], str(app.LOGIN_WINDOW_SECONDS))
+            with patch("app.upstream", return_value=(200, {"result": [app.LOGIN_USERNAME_MAX_ATTEMPTS + 1, 2]})):
+                self.assertTrue(self.distributed_limiter("Trent_One"))
+            with patch("app.upstream", return_value=(200, {"result": [2, app.LOGIN_GLOBAL_MAX_ATTEMPTS + 1]})):
+                self.assertTrue(self.distributed_limiter("Other_Name"))
+            with patch("app.upstream", return_value=(503, {})):
+                with self.assertRaises(app.ApiError) as error:
+                    self.distributed_limiter("Trent_One")
+        self.assertEqual(error.exception.status, 503)
+
+    def test_global_bucket_is_shared_across_high_cardinality_usernames(self):
+        env = {"UPSTASH_REDIS_REST_URL": "https://redis.example.test", "UPSTASH_REDIS_REST_TOKEN": "redis-test-token"}
+        payloads = []
+
+        def simulate_redis(_method, _url, _headers, payload):
+            payloads.append(payload)
+            # Each individual name is under its limit, but shared app traffic is over it.
+            return 200, {"result": [1, app.LOGIN_GLOBAL_MAX_ATTEMPTS + 1]}
+
+        with patch.dict(os.environ, env), patch("app.upstream", side_effect=simulate_redis):
+            self.assertTrue(self.distributed_limiter("Guess_One"))
+            self.assertTrue(self.distributed_limiter("Guess_Two"))
+        self.assertEqual(len(payloads), 2)
+        self.assertNotEqual(payloads[0][3], payloads[1][3])
+        self.assertEqual(payloads[0][4], payloads[1][4])
+        self.assertEqual(payloads[0][4], "steady:username-login:global")
+        self.assertNotIn("Guess_One", json.dumps(payloads))
+        self.assertNotIn("Guess_Two", json.dumps(payloads))
+
+    def test_global_limiter_blocks_before_username_lookups(self):
+        self.rate_limit_mock.return_value = True
+        status, data = self.request(
+            "/api/auth/username-login", "POST", {"username": "guess_001", "password": "pw"},
+            token=None, extra_headers={"X-Forwarded-For": "198.51.100.42"})
+        self.assertEqual(status, 429)
+        self.assertEqual(data["error"], "Too many sign-in attempts. Wait before trying again.")
+        self.rate_limit_mock.assert_called_once_with("guess_001")
+        self.feature_mock.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_distributed_limiter_fails_closed_on_malformed_counter_results(self):
+        env = {"UPSTASH_REDIS_REST_URL": "https://redis.example.test", "UPSTASH_REDIS_REST_TOKEN": "redis-test-token"}
+        with patch.dict(os.environ, env):
+            for response in ((200, {"result": 1}), (200, {"result": [1]}),
+                             (200, {"result": [1, True]}), (503, {})):
+                with self.subTest(response=response), patch("app.upstream", return_value=response):
+                    with self.assertRaises(app.ApiError) as error:
+                        self.distributed_limiter("Trent_One")
+                    self.assertEqual(error.exception.status, 503)
+
+
+if __name__ == "__main__":
+    unittest.main()

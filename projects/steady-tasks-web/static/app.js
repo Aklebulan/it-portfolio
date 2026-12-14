@@ -32,6 +32,9 @@ const STORAGE_KEYS = {
   theme: 'steady-tasks-theme',
   background: 'steady-tasks-background',
   tone: 'steady-tasks-tone-enabled',
+  remindersEnabled: 'steady-tasks-reminders-enabled',
+  reminderTone: 'steady-tasks-reminder-tone',
+  reminderFired: 'steady-tasks-reminder-fired',
   music: 'steady-tasks-music-url',
   trophy: 'steady-tasks-trophy-settings'
 };
@@ -85,6 +88,7 @@ async function refresh() {
     rewardUnlocked = tasks.some(task => !!task.completed_at);
     render();
     updateRewardLink();
+    checkDueReminders();
   } catch (e) {
     if (sessionVersion === window.steadyAuth.getSessionVersion()) showMessage(e.message);
   }
@@ -247,6 +251,98 @@ function updateTimes() {
       line.classList.toggle('late', left < 0);
     }
   }
+}
+
+const REMINDER_TONES = {
+  'soft-chime': { type: 'sine', notes: [660] },
+  'double-chime': { type: 'sine', notes: [784, 988], gap: 0.18 },
+  'rising-notes': { type: 'triangle', notes: [523, 659, 784], gap: 0.16 },
+  'gentle-pulse': { type: 'sine', notes: [440, 440], gap: 0.28 },
+  'bright-bell': { type: 'triangle', notes: [1047, 784], gap: 0.2 }
+};
+let reminderAudioContext = null;
+let lastReminderSoundAt = 0;
+const firedReminders = new Set((() => {
+  try {
+    const saved = JSON.parse(storage.get(STORAGE_KEYS.reminderFired) || '[]');
+    return Array.isArray(saved) ? saved.filter(item => typeof item === 'string').slice(-300) : [];
+  } catch { return []; }
+})());
+
+function reminderFingerprint(task) {
+  return String(task.id) + '|' + String(task.deadline);
+}
+
+function rememberReminder(key) {
+  firedReminders.add(key);
+  if (firedReminders.size > 300) firedReminders.delete(firedReminders.values().next().value);
+  storage.set(STORAGE_KEYS.reminderFired, JSON.stringify([...firedReminders]));
+}
+
+function addReminderNotice(task) {
+  const region = document.querySelector('#reminder-region');
+  if (!region) return;
+  const notice = node('article', 'reminder-notice');
+  notice.setAttribute('role', 'status');
+  const copy = node('p', '', 'Deadline reached: ' + task.title);
+  const dismiss = node('button', 'reminder-dismiss', 'Dismiss');
+  dismiss.type = 'button';
+  dismiss.setAttribute('aria-label', 'Dismiss deadline reminder for ' + task.title);
+  dismiss.addEventListener('click', () => notice.remove());
+  notice.append(copy, dismiss);
+  region.append(notice);
+}
+
+function checkDueReminders() {
+  if (!document.querySelector('#reminders-enabled')?.checked || document.querySelector('#app-content')?.hidden) return;
+  const now = Date.now();
+  for (const task of tasks) {
+    const due = Date.parse(task.deadline);
+    if (task.completed_at || !Number.isFinite(due) || due > now) continue;
+    const key = reminderFingerprint(task);
+    if (firedReminders.has(key)) continue;
+    rememberReminder(key);
+    addReminderNotice(task);
+    // Keep one audio burst for several tasks due at once; every task still gets its own banner.
+    if (now - lastReminderSoundAt >= 1200) {
+      lastReminderSoundAt = now;
+      playReminderTone(storage.get(STORAGE_KEYS.reminderTone) || 'soft-chime').then(played => {
+        if (!played) showSettingsMessage('The in-app reminder appeared, but this browser did not allow its sound. Open Settings and tap Preview sound to test audio playback.');
+      });
+    }
+  }
+}
+
+async function playReminderTone(toneName) {
+  try {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return false;
+    if (!reminderAudioContext || reminderAudioContext.state === 'closed') reminderAudioContext = new AudioContextClass();
+    if (reminderAudioContext.state !== 'running') await reminderAudioContext.resume();
+    if (reminderAudioContext.state !== 'running') return false;
+    const context = reminderAudioContext;
+    const tone = REMINDER_TONES[toneName] || REMINDER_TONES['soft-chime'];
+    const gap = tone.gap || 0;
+    tone.notes.forEach((frequency, index) => {
+      const start = context.currentTime + index * gap;
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.type = tone.type;
+      oscillator.frequency.setValueAtTime(frequency, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.075, start + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.2);
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start(start);
+      oscillator.stop(start + 0.21);
+    });
+    return true;
+  } catch { return false; }
+}
+
+function clearReminderNotices() {
+  document.querySelector('#reminder-region')?.replaceChildren();
 }
 
 function playCompletionTone() {

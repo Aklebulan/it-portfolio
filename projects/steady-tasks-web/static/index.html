@@ -4,15 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f7f1">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Steady">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <title>Steady Tasks</title>
-  <link rel="stylesheet" href="style.css?v=2">
-  <link rel="stylesheet" href="style-settings.css?v=2">
-  <link rel="stylesheet" href="style-trophies.css?v=2">
-  <link rel="stylesheet" href="auth.css?v=1">
-  <script src="app-auth.js?v=1" defer></script>
-  <script src="app.js?v=2" defer></script>
-  <script src="app-settings.js?v=2" defer></script>
-  <script src="app-render.js?v=2" defer></script>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style-settings.css?v=4">
+  <link rel="stylesheet" href="style-trophies.css?v=4">
+  <link rel="stylesheet" href="auth.css?v=4">
+  <script src="app-auth.js?v=4" defer></script>
+  <script src="app.js?v=4" defer></script>
+  <script src="app-settings.js?v=4" defer></script>
+  <script src="push-settings.js?v=1" defer></script>
+  <script src="app-render.js?v=4" defer></script>
+  <script src="world-panel.js?v=5" defer></script>
 </head>
 <body>
   <aside id="settings-panel" class="settings-panel" aria-labelledby="settings-title" hidden>
@@ -35,12 +41,30 @@
       <input id="background-file" class="visually-hidden" type="file" accept="image/*" aria-label="Choose a background image from this device">
       <button id="background-clear" class="text-button" type="button">Remove background</button>
     </section>
+    <section class="setting-group" aria-labelledby="reminder-title">
+      <h3 id="reminder-title">In-app deadline reminders</h3>
+      <p class="setting-help">Shows a reminder while Steady Tasks is open. These are not phone push or email reminders.</p>
+      <label class="check-row" for="reminders-enabled"><input id="reminders-enabled" type="checkbox"><span><strong>Enable deadline reminders</strong><small>Stored on this device only</small></span></label>
+      <label class="field reminder-tone-field" for="reminder-tone"><span>Reminder tone</span><select id="reminder-tone" disabled><option value="soft-chime">Soft chime (default)</option><option value="double-chime">Double chime</option><option value="rising-notes">Rising notes</option><option value="gentle-pulse">Gentle pulse</option><option value="bright-bell">Bright bell</option></select></label>
+      <div class="music-actions"><button id="reminder-preview" class="secondary-button" type="button" disabled>Preview sound</button></div>
+      <p class="setting-help reminder-audio-help">No notification permission is requested. Browser audio may need a user tap; preview the tone to check playback.</p>
+    </section>
+    <section class="setting-group" aria-labelledby="phone-push-title">
+      <h3 id="phone-push-title">Phone notifications when the app is closed</h3>
+      <p class="setting-help">Optional web push for deadline reminders. Requires notification permission and a supported browser; on iPhone/iPad, add this site to the Home Screen first. Task reminder email is not available.</p>
+      <div class="music-actions"><button id="push-enable" class="secondary-button" type="button">Enable phone notifications</button><button id="push-disable" class="text-button" type="button" hidden>Turn off</button></div>
+      <p id="push-status" class="setting-help" role="status" aria-live="polite">Checking browser support…</p>
+    </section>
     <section class="setting-group" aria-labelledby="sound-title">
       <h3 id="sound-title">Sound &amp; music</h3>
       <label class="check-row" for="tone-enabled"><input id="tone-enabled" type="checkbox"><span><strong>Enable task sounds</strong><small>Optional completion tone</small></span></label>
       <label class="field music-field" for="music-url"><span>Music reward link</span><input id="music-url" type="url" inputmode="url" placeholder="Spotify, SoundCloud or Audiomack URL" autocomplete="url"></label>
       <p class="setting-help">Saved locally. Internet is needed; music starts when you press its link.</p>
       <div class="music-actions"><button id="music-save" class="secondary-button" type="button">Save link</button><button id="music-clear" class="text-button" type="button">Clear</button></div>
+    </section>
+    <section class="setting-group" aria-labelledby="world-setting-title">
+      <h3 id="world-setting-title">World information</h3>
+      <label class="check-row" for="world-enabled"><input id="world-enabled" type="checkbox" checked><span><strong>Show currency rates and news links</strong><small>Rates use the internet; news opens directly at its source. This preference stays on this device.</small></span></label>
     </section>
     <p id="settings-message" class="settings-message" role="status" aria-live="polite"></p>
   </aside>
@@ -52,16 +76,26 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true">✓</span><span>Steady <b>Tasks</b></span></div>
       <div class="topbar-actions"><span id="account-label" class="account-label"></span><button id="settings-open" class="settings-open" type="button" aria-label="Settings" title="Settings" aria-controls="settings-panel" aria-expanded="false" hidden><svg class="settings-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12.22 2h-.44a2 2 0 0 0-2 1.72l-.1.7a2 2 0 0 1-1.01 1.4l-.6.35a2 2 0 0 1-1.72.16l-.65-.26a2 2 0 0 0-2.53.89l-.22.38a2 2 0 0 0 .53 2.62l.55.42a2 2 0 0 1 .77 1.56v.7a2 2 0 0 1-.77 1.56l-.55.42a2 2 0 0 0-.53 2.62l.22.38a2 2 0 0 0 2.53.89l.65-.26a2 2 0 0 1 1.72.16l.6.35a2 2 0 0 1 1.01 1.4l.1.7a2 2 0 0 0 2 1.72h.44a2 2 0 0 0 2-1.72l.1-.7a2 2 0 0 1 1.01-1.4l.6-.35a2 2 0 0 1 1.72-.16l.65.26a2 2 0 0 0 2.53-.89l.22-.38a2 2 0 0 0-.53-2.62l-.55-.42a2 2 0 0 1-.77-1.56v-.7a2 2 0 0 1 .77-1.56l.55-.42a2 2 0 0 0 .53-2.62l-.22-.38a2 2 0 0 0-2.53-.89l-.65.26a2 2 0 0 1-1.72-.16l-.6-.35a2 2 0 0 1-1.01-1.4l-.1-.7a2 2 0 0 0-2-1.72z"/><circle cx="12" cy="12" r="3"/></svg></button><button id="sign-out" class="secondary-button sign-out" type="button" hidden>Sign out</button></div>
     </header>
+    <div id="reminder-region" class="reminder-region" aria-live="polite" aria-relevant="additions" aria-label="Task deadline reminders"></div>
     <section id="auth-gate" class="auth-gate panel" aria-labelledby="auth-heading" hidden>
       <p class="eyebrow">Your private workspace</p>
       <h1 id="auth-heading">Welcome back</h1>
       <p class="intro">Sign in or create an account to keep your tasks private and synced.</p>
       <form id="auth-form" class="auth-form">
-        <label class="field" for="auth-email"><span>Email</span><input id="auth-email" type="email" autocomplete="email" maxlength="254" required></label>
+        <label class="field" for="auth-email"><span id="identity-label">Email or username</span><input id="auth-email" type="text" autocomplete="username" maxlength="254" required></label>
         <label class="field" for="auth-password"><span>Password</span><input id="auth-password" type="password" autocomplete="current-password" minlength="8" required></label>
         <button id="auth-submit" class="primary" type="submit">Sign in</button>
       </form>
       <button id="auth-mode" class="text-button auth-mode" type="button">New here? Create an account</button>
+      <button id="auth-resend" class="text-button auth-resend" type="button" hidden>Resend confirmation email</button>
+      <section id="username-setup" class="username-setup" hidden aria-labelledby="username-heading">
+        <h2 id="username-heading">Choose your username</h2>
+        <p>Set a unique username to finish signing in. Your tasks stay with this account.</p>
+        <form id="username-form" class="auth-form">
+          <label class="field" for="new-username"><span>Username</span><input id="new-username" type="text" autocomplete="username" minlength="3" maxlength="20" pattern="[A-Za-z][A-Za-z0-9_]{2,19}" required></label>
+          <button id="username-submit" class="primary" type="submit">Save username</button>
+        </form>
+      </section>
       <p id="auth-message" class="auth-message" role="status" aria-live="polite"></p>
     </section>
     <main id="app-content" hidden>
@@ -78,6 +112,18 @@
           <p class="streak-help">Streaks count completed tasks on consecutive local days; deleting or reopening tasks can shorten one.</p>
           <a id="music-reward" class="music-reward" href="#" target="_blank" rel="noopener noreferrer" hidden>Play your reward music <span aria-hidden="true">↗</span></a>
         </div>
+      </section>
+      <section id="world-panel" class="panel add-panel" aria-labelledby="world-title" hidden>
+        <div class="section-heading"><div><p class="eyebrow">A quick look around</p><h2 id="world-title">World news &amp; currencies</h2></div></div>
+        <p class="hint">Online only. You can turn this panel off in Settings.</p>
+        <h3>News from the source</h3>
+        <p>Headlines are not copied into this app: VOA says exclusively produced material is public domain, but its site can also include third-party copyrighted work that may not be redistributed. Open the source for current headlines.</p>
+        <p class="hint"><a href="https://www.voanews.com/" target="_blank" rel="noopener noreferrer">Visit VOA News</a> · <a href="https://www.voanews.com/rssfeeds" target="_blank" rel="noopener noreferrer">VOA RSS directory</a> · <a href="https://learningenglish.voanews.com/p/6021.html" target="_blank" rel="noopener noreferrer">VOA terms of use</a></p>
+        <h3>Currency scale</h3>
+        <label class="field" for="world-amount"><span>Amount in US dollars (USD)</span><input id="world-amount" type="number" min="0" max="1000000000" step="any" value="1"></label>
+        <p id="world-rates-status" role="status">Loading rates…</p>
+        <ul id="world-rates-list"></ul>
+        <p class="hint">Indicative rates, not a quote; fees and bank rates vary. Data: <a href="https://canjean.com" target="_blank" rel="noopener noreferrer">Canjean</a>.</p>
       </section>
       <section class="panel add-panel">
         <div class="section-heading"><div><p class="eyebrow">A fresh start</p><h2>Add a task</h2></div></div>

@@ -2,9 +2,15 @@
 """Steady Tasks hosted edition: same-origin API backed by Supabase Auth and RLS."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
+import socket
+import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,6 +18,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from app_static import serve_static
+from world_data import get_world_data
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -19,6 +26,14 @@ MAX_BODY = 10_000
 TIMEOUT = 8
 ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
 TASK_FIELDS = "id,title,created_at,deadline,completed_at"
+USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{2,19}$")
+LOGIN_WINDOW_SECONDS = 900
+LOGIN_USERNAME_MAX_ATTEMPTS = 10
+LOGIN_GLOBAL_MAX_ATTEMPTS = 600
+UNKNOWN_USERNAME_USER_ID = "00000000-0000-4000-8000-000000000000"
+USERNAME_FAILURE_MIN_SECONDS = 0.20
+MAX_CONCURRENT_REQUESTS = 32
+REQUEST_READ_TIMEOUT_SECONDS = 10
 
 
 class ApiError(Exception):
@@ -76,7 +91,38 @@ def upstream(method: str, url: str, headers: dict, payload=None):
         raise ApiError(503, "The storage service is temporarily unavailable.")
 
 
-def bearer_user(token: str):
+def openapi_declares_argument(document, operation, argument_name):
+    """Recognize the RPC input in OpenAPI 2 or 3 request-body layouts."""
+    def has_property(schema):
+        if not isinstance(schema, dict):
+            return False
+        properties = schema.get("properties")
+        if isinstance(properties, dict) and argument_name in properties:
+            return True
+        ref = schema.get("$ref")
+        if isinstance(ref, str):
+            pieces = ref.strip("#/").split("/")
+            if len(pieces) >= 2 and pieces[0] in ("definitions", "schemas"):
+                components = document.get("components", {}) if isinstance(document, dict) else {}
+                container = document.get("definitions", {}) if pieces[0] == "definitions" else (components.get("schemas", {}) if isinstance(components, dict) else {})
+                target = container.get(pieces[1]) if isinstance(container, dict) else None
+                return isinstance(target, dict) and isinstance(target.get("properties"), dict) and argument_name in target["properties"]
+        return False
+
+    parameters = operation.get("parameters", []) if isinstance(operation, dict) else []
+    for parameter in parameters if isinstance(parameters, list) else []:
+        if not isinstance(parameter, dict):
+            continue
+        if parameter.get("name") == argument_name or has_property(parameter.get("schema")):
+            return True
+    request_body = operation.get("requestBody") if isinstance(operation, dict) else None
+    content = request_body.get("content") if isinstance(request_body, dict) else None
+    if isinstance(content, dict):
+        return any(has_property(media.get("schema")) for media in content.values() if isinstance(media, dict))
+    return False
+
+
+def bearer_user_record(token: str):
     base, key = config()
     status, data = upstream("GET", base + "/auth/v1/user", {
         "apikey": key, "Authorization": "Bearer " + token, "Accept": "application/json"
@@ -85,7 +131,234 @@ def bearer_user(token: str):
         raise ApiError(401, "Your session has expired. Sign in again.")
     if status < 200 or status >= 300 or not isinstance(data, dict) or not isinstance(data.get("id"), str):
         raise ApiError(503, "Could not verify your session. Please try again.")
+    return base, key, data
+
+
+def bearer_user(token: str):
+    base, key, data = bearer_user_record(token)
     return base, key, data["id"]
+
+
+def private_service_key():
+    """Load a server-only Supabase secret; never include it in browser config."""
+    secret = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_SECRET_KEY") or "").strip()
+    if not secret or secret.startswith(("sb_publishable_", "sbp_")) or len(secret) > 4096:
+        raise ApiError(503, "Username sign-in is not configured yet.")
+    try:
+        import base64
+        segment = secret.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+        if not isinstance(claims, dict) or claims.get("role") != "service_role":
+            raise ApiError(503, "Username sign-in is not configured yet.")
+    except ApiError:
+        raise
+    except (IndexError, ValueError, AttributeError, json.JSONDecodeError, UnicodeDecodeError):
+        # New sb_secret_* keys are opaque but server-only; legacy JWTs must
+        # carry the service_role claim so an unrelated key cannot be accepted.
+        if not secret.startswith("sb_secret_"):
+            raise ApiError(503, "Username sign-in is not configured yet.")
+    return secret
+
+
+def clean_username(value):
+    if not isinstance(value, str) or not USERNAME_RE.fullmatch(value):
+        raise ApiError(400, "Choose a username using 3–20 letters, numbers, or underscores; it must start with a letter.")
+    return value
+
+
+def distributed_login_rate_limited(username):
+    """Atomically enforce shared account and global limits; fail closed on Redis errors.
+
+    The socket peer is a Render proxy address, not a visitor identity. Forwarded
+    headers are intentionally ignored. A shared global bucket caps sprays over
+    many names; the per-username bucket prevents concentrated guessing. Username
+    keys are HMACed so Redis keys don't expose submitted account names.
+    """
+    endpoint = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
+    token = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        parsed.port
+    except ValueError:
+        parsed = None
+    if (not token or len(token) > 4096 or parsed is None or parsed.scheme != "https"
+            or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment):
+        raise ApiError(503, "Username sign-in is not configured yet.")
+    name_digest = hmac.new(token.encode(), ("username:" + username.lower()).encode(), hashlib.sha256).hexdigest()
+    # One Lua execution makes the two fixed-window counters indivisible. Repair
+    # missing TTLs too, so a stray persistent key cannot permanently lock auth.
+    script = (
+        "local name_count=redis.call('INCR',KEYS[1]); "
+        "if name_count==1 or redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; "
+        "local global_count=redis.call('INCR',KEYS[2]); "
+        "if global_count==1 or redis.call('TTL',KEYS[2])<0 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; "
+        "return {name_count,global_count}"
+    )
+    status, result = upstream("POST", endpoint, {
+        "Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"
+    }, ["EVAL", script, "2", "steady:username-login:name:" + name_digest,
+        "steady:username-login:global", str(LOGIN_WINDOW_SECONDS)])
+    counts = result.get("result") if isinstance(result, dict) else None
+    if (status != 200 or not isinstance(counts, list) or len(counts) != 2
+            or any(type(count) is not int or count < 1 for count in counts)):
+        raise ApiError(503, "Username sign-in is temporarily unavailable.")
+    name_count, global_count = counts
+    return name_count > LOGIN_USERNAME_MAX_ATTEMPTS or global_count > LOGIN_GLOBAL_MAX_ATTEMPTS
+
+
+def username_feature_config():
+    """Verify username prerequisites and the deployed schema before enabling it.
+
+    This is deliberately independent of the email-auth/task paths. A failed or
+    incomplete probe disables only username features; callers must not treat it
+    as evidence that an authenticated account or its tasks are invalid.
+    """
+    base, public_key = config()
+    service_key = private_service_key()
+    redis_url = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
+    redis_token = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(redis_url)
+        parsed.port
+    except ValueError:
+        parsed = None
+    if (not redis_token or len(redis_token) > 4096 or parsed is None
+            or parsed.scheme != "https" or not parsed.hostname or parsed.username
+            or parsed.password or parsed.query or parsed.fragment):
+        raise ApiError(503, "Username sign-in is not configured yet.")
+
+    redis_headers = {"Authorization": "Bearer " + redis_token,
+                     "Content-Type": "application/json", "Accept": "application/json"}
+    status, pong = upstream("POST", redis_url, redis_headers, ["PING"])
+    if status != 200 or not isinstance(pong, dict) or pong.get("result") != "PONG":
+        raise ApiError(503, "Username sign-in is temporarily unavailable.")
+
+    admin_headers = {"apikey": service_key, "Authorization": "Bearer " + service_key,
+                     "Accept": "application/openapi+json"}
+    # A zero-row select verifies the server credential can use the migrated
+    # table without reading or exposing any account mapping.
+    status, rows = upstream("GET", base + "/rest/v1/account_usernames?select=user_id&limit=0",
+                            admin_headers)
+    if status != 200 or rows != []:
+        raise ApiError(503, "Username sign-in is not available yet.")
+    # PostgREST's schema document is the read-only way to confirm the write RPC
+    # is in its deployed schema cache. Never call the RPC with a claimable value.
+    status, schema = upstream("GET", base + "/rest/v1/", admin_headers)
+    paths = schema.get("paths") if isinstance(schema, dict) else None
+    table_path = paths.get("/account_usernames") if isinstance(paths, dict) else None
+    rpc_path = paths.get("/rpc/claim_account_username") if isinstance(paths, dict) else None
+    rpc_post = rpc_path.get("post") if isinstance(rpc_path, dict) else None
+    if (status != 200 or not isinstance(table_path, dict) or not isinstance(table_path.get("get"), dict)
+            or not openapi_declares_argument(schema, rpc_post, "requested_username")):
+        raise ApiError(503, "Username sign-in is not available yet.")
+    return base, public_key, service_key
+
+
+def username_feature_ready(token):
+    """Return a non-disclosing readiness bit for a verified signed-in user."""
+    _base, _key, user = bearer_user_record(token)
+    if not (user.get("email_confirmed_at") or user.get("confirmed_at")):
+        return {"ready": False}
+    try:
+        username_feature_config()
+    except ApiError:
+        return {"ready": False}
+    return {"ready": True}
+
+
+def username_status(token):
+    base, key, user = bearer_user_record(token)
+    if not (user.get("email_confirmed_at") or user.get("confirmed_at")):
+        raise ApiError(403, "Confirm your email before setting a username.")
+    username_feature_config()
+    path = "account_usernames?select=username&user_id=eq." + urllib.parse.quote(user["id"], safe="")
+    status, rows = upstream("GET", base + "/rest/v1/" + path, {
+        "apikey": key, "Authorization": "Bearer " + token, "Accept": "application/json"
+    })
+    if status in (401, 403):
+        raise ApiError(401, "Your session is no longer valid. Sign in again.")
+    if status < 200 or status >= 300 or not isinstance(rows, list) or len(rows) > 1:
+        raise ApiError(503, "Could not check your username right now. Please try again.")
+    if rows and not isinstance(rows[0].get("username"), str):
+        raise ApiError(503, "Username data is unavailable. Please try again.")
+    return {"username": rows[0]["username"] if rows else None}
+
+
+def claim_username(token, requested):
+    clean_username(requested)
+    base, key, user = bearer_user_record(token)
+    if not (user.get("email_confirmed_at") or user.get("confirmed_at")):
+        raise ApiError(403, "Confirm your email before setting a username.")
+    username_feature_config()
+    status, result = upstream("POST", base + "/rest/v1/rpc/claim_account_username", {
+        "apikey": key, "Authorization": "Bearer " + token, "Accept": "application/json",
+        "Content-Type": "application/json", "Prefer": "return=representation"
+    }, {"requested_username": requested})
+    if status in (401, 403):
+        raise ApiError(401, "Your session is no longer valid. Sign in again.")
+    if status in (400, 409):
+        raise ApiError(409, "That username is unavailable. Choose another one.")
+    if status < 200 or status >= 300:
+        raise ApiError(503, "Could not save your username right now. Please try again.")
+    return {"username": requested}
+
+
+def username_login(handler, obj):
+    username = clean_username(obj.get("username"))
+    password = obj.get("password")
+    if not isinstance(password, str) or not password or len(password) > 256:
+        raise ApiError(400, "Enter a valid username and password.")
+    # Apply the shared limiter before schema probes and account lookups, so
+    # blocked attempts do not continue to consume Supabase resources. Forwarded
+    # headers are not a trusted source of visitor identity.
+    if distributed_login_rate_limited(username):
+        raise ApiError(429, "Too many sign-in attempts. Wait before trying again.")
+    # Fail closed for this feature if any secret, limiter, table, or RPC
+    # prerequisite is absent. The email-auth/task paths do not use this gate.
+    base, public_key, service_key = username_feature_config()
+    failure_started = time.monotonic()
+    admin_headers = {"apikey": service_key, "Authorization": "Bearer " + service_key, "Accept": "application/json"}
+    lookup = "account_usernames?select=user_id&username_key=eq." + urllib.parse.quote(username.lower(), safe="")
+    status, rows = upstream("GET", base + "/rest/v1/" + lookup, admin_headers)
+    if status != 200 or not isinstance(rows, list) or len(rows) > 1:
+        raise ApiError(503, "Username sign-in is temporarily unavailable.")
+    user_id = rows[0].get("user_id") if rows else None
+    if rows and (not isinstance(user_id, str) or not ID_RE.fullmatch(user_id)):
+        raise ApiError(503, "Username sign-in is temporarily unavailable.")
+    known_username = bool(rows)
+    # An absent name still performs an Admin API lookup. This narrows the
+    # deterministic work/timing gap, but does not claim network constant-time.
+    lookup_id = user_id if known_username else UNKNOWN_USERNAME_USER_ID
+    status, user = upstream("GET", base + "/auth/v1/admin/users/" + lookup_id, admin_headers)
+    if not known_username and status == 404:
+        user = {}
+    elif status != 200 or not isinstance(user, dict):
+        raise ApiError(503, "Username sign-in is temporarily unavailable.")
+    if isinstance(user.get("user"), dict):
+        user = user["user"]
+    email = None
+    if known_username and (user.get("email_confirmed_at") or user.get("confirmed_at")):
+        email = user.get("email") if isinstance(user.get("email"), str) else None
+    # Unknown and unverified names use a synthetic address and the same
+    # generic failed-password path as a wrong password for an existing name.
+    auth_email = email or (username.lower() + "@invalid-usernames.invalid")
+    status, result = upstream("POST", base + "/auth/v1/token?grant_type=password", {
+        "apikey": public_key, "Content-Type": "application/json", "Accept": "application/json"
+    }, {"email": auth_email, "password": password})
+    if status < 200 or status >= 300 or not isinstance(result, dict) or not result.get("access_token") or not result.get("refresh_token"):
+        # A short floor reduces small deterministic timing differences. Network
+        # variance can still leak timing, so distributed limits remain required.
+        remaining = USERNAME_FAILURE_MIN_SECONDS - (time.monotonic() - failure_started)
+        if remaining > 0:
+            time.sleep(remaining)
+        raise ApiError(401, "That username and password were not accepted.")
+    # The resolved address is never returned as a JSON field; the access token
+    # remains a standard Supabase user JWT required by the current RLS client.
+    result = dict(result)
+    if isinstance(result.get("user"), dict):
+        result["user"] = {k: v for k, v in result["user"].items() if k != "email"}
+    result.pop("email", None)
+    return result
 
 
 def database(method: str, base: str, key: str, token: str, path: str, payload=None, prefer=None):
@@ -182,11 +455,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             try:
                 base, key = config()
-                return self.json_response(200, {"supabaseUrl": base, "publishableKey": key})
+                vapid_public_key = os.environ.get("VAPID_PUBLIC_KEY", "").strip()
+                if not re.fullmatch(r"[A-Za-z0-9_-]{80,100}", vapid_public_key):
+                    vapid_public_key = ""
+                return self.json_response(200, {"supabaseUrl": base, "publishableKey": key, "vapidPublicKey": vapid_public_key})
             except ApiError as exc:
                 return self.json_response(exc.status, {"error": exc.message})
+        if path == "/api/auth/username-readiness":
+            return self.run_api(lambda: username_feature_ready(self.access_token()))
+        if path == "/api/auth/username":
+            return self.run_api(lambda: username_status(self.access_token()))
         if path == "/api/tasks":
             return self.run_api(lambda: self.list_tasks())
+        if path == "/api/world/rates":
+            try:
+                return self.json_response(200, get_world_data(path.rsplit('/', 1)[-1]))
+            except Exception:
+                return self.json_response(503, {"error": "Information temporarily unavailable. Please try again later."})
         return serve_static(self, path, STATIC)
 
     def run_api(self, operation, success_status=200):
@@ -212,7 +497,12 @@ class Handler(BaseHTTPRequestHandler):
         return task_id if sep and prefix == "" and ID_RE.fullmatch(task_id) else None
 
     def do_POST(self):
-        if urllib.parse.urlsplit(self.path).path != "/api/tasks":
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/auth/username-login":
+            return self.run_api(lambda: username_login(self, self.read_json()))
+        if path == "/api/auth/username":
+            return self.run_api(lambda: claim_username(self.access_token(), self.read_json().get("username")))
+        if path != "/api/tasks":
             return self.json_response(404, {"error": "Not found."})
         return self.run_api(self.create_task, 201)
 
@@ -269,8 +559,66 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(ThreadingHTTPServer):
+    """Threaded HTTP server with finite request concurrency and socket reads."""
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True,
+                 *, max_concurrent_requests=MAX_CONCURRENT_REQUESTS,
+                 read_timeout=REQUEST_READ_TIMEOUT_SECONDS):
+        if type(max_concurrent_requests) is not int or max_concurrent_requests < 1:
+            raise ValueError("max_concurrent_requests must be a positive integer")
+        if not isinstance(read_timeout, (int, float)) or read_timeout <= 0:
+            raise ValueError("read_timeout must be positive")
+        self._request_slots = threading.BoundedSemaphore(max_concurrent_requests)
+        self.read_timeout = float(read_timeout)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def get_request(self):
+        request, client_address = super().get_request()
+        try:
+            # A stalled request line, headers, or body cannot occupy a worker forever.
+            request.settimeout(self.read_timeout)
+        except OSError:
+            self.shutdown_request(request)
+            raise
+        return request, client_address
+
+    def process_request(self, request, client_address):
+        if not self._request_slots.acquire(blocking=False):
+            # Fail fast rather than creating an unbounded queue of worker threads.
+            try:
+                request.settimeout(1.0)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Connection: close\r\nContent-Length: 0\r\n"
+                    b"Retry-After: 1\r\n\r\n"
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
+
+    def handle_error(self, request, client_address):
+        # Client disconnects/timeouts are expected under the enforced read limit.
+        error = sys.exc_info()[1]
+        if isinstance(error, OSError):
+            return
+        # Keep traceback/request details (including headers) out of hosted logs.
+        print("Steady Tasks: request handler failed", file=sys.stderr, flush=True)
 
 
 def main():

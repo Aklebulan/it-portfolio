@@ -97,6 +97,12 @@ class HostedHttpTests(unittest.TestCase):
                 self.assertEqual(response.status, 200, asset)
                 self.assertGreater(len(response.read()), 0, asset)
 
+    def test_news_proxy_endpoint_is_removed(self):
+        status, data = self.request("/api/world/news", token=None)
+        self.assertEqual(status, 404)
+        self.assertEqual(data["error"], "Not found.")
+        self.assertEqual(self.upstream_mock.call_count, 0)
+
     def test_unknown_request_query_is_not_written_to_access_logs(self):
         captured = io.StringIO()
         with contextlib.redirect_stderr(captured):

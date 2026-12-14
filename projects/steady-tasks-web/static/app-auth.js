@@ -9,9 +9,15 @@
   const app = document.querySelector('#app-content');
   const gate = document.querySelector('#auth-gate');
   const modeButton = document.querySelector('#auth-mode');
+  const resendButton = document.querySelector('#auth-resend');
   const submitButton = document.querySelector('#auth-submit');
   const signOutButton = document.querySelector('#sign-out');
   const accountLabel = document.querySelector('#account-label');
+  const identityLabel = document.querySelector('#identity-label');
+  const usernameSetup = document.querySelector('#username-setup');
+  const usernameForm = document.querySelector('#username-form');
+  const usernameInput = document.querySelector('#new-username');
+  const usernameSubmit = document.querySelector('#username-submit');
   const settingsButton = document.querySelector('#settings-open');
   let config = null;
   let currentMode = 'signin';
@@ -19,17 +25,29 @@
   let refreshPromise = null;
   // Invalidates async work whenever the signed-in identity changes.
   let sessionRevision = 0;
+  let verificationPending = false;
+  let resendTimer = null;
 
   function readSession() {
     try {
       const value = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
-      return value && typeof value.access_token === 'string' && typeof value.refresh_token === 'string' ? value : null;
+      if (!value || typeof value.access_token !== 'string' || typeof value.refresh_token !== 'string') return null;
+      // Older username-login sessions stored a redacted user object. Preserve
+      // that UI choice on reload; this does not remove email from the JWT.
+      if (value.auth_method !== 'username' && value.auth_method !== 'email') {
+        value.auth_method = value.user && value.user.id && !value.user.email ? 'username' : 'email';
+      }
+      return value;
     } catch { return null; }
   }
   function saveSession(value) {
     if (!value || typeof value.access_token !== 'string' || typeof value.refresh_token !== 'string') return false;
     const expiry = Number(value.expires_at) || (Math.floor(Date.now() / 1000) + Number(value.expires_in || 3600));
-    session = { access_token: value.access_token, refresh_token: value.refresh_token, expires_at: expiry, user: value.user || session?.user || null };
+    session = {
+      access_token: value.access_token, refresh_token: value.refresh_token, expires_at: expiry,
+      user: value.user || session?.user || null,
+      auth_method: value.auth_method || session?.auth_method || 'email'
+    };
     try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); return true; }
     catch { session = null; return false; }
   }
@@ -45,18 +63,68 @@
     });
     let data = {};
     try { data = await response.json(); } catch {}
-    if (!response.ok) throw new Error(data.msg || data.message || data.error_description || data.error || 'Authentication failed. Please try again.');
+    if (!response.ok) {
+      if (response.status === 429) throw new Error('Too many requests. Wait a little before trying again.');
+      if (path.startsWith('signup')) throw new Error('Could not create the account. Check the email and password, then try again.');
+      if (path.startsWith('resend')) throw new Error('Could not request another confirmation email right now. Wait a little and try again.');
+      if (path.includes('grant_type=password')) throw new Error('That email and password were not accepted.');
+      throw new Error('Authentication could not be completed. Please try again.');
+    }
     return data;
   }
   function showSignedIn(user) {
     sessionRevision += 1;
     gate.hidden = true;
     app.hidden = false;
+    usernameSetup.hidden = true;
+    form.hidden = false;
+    modeButton.hidden = false;
     if (settingsButton) settingsButton.hidden = false;
     signOutButton.hidden = false;
-    accountLabel.textContent = user?.email || session?.user?.email || 'Signed in';
+    accountLabel.textContent = session?.auth_method === 'username' ? 'Signed in' : (user?.email || session?.user?.email || 'Signed in');
     setStatus('');
     window.dispatchEvent(new CustomEvent('steady-auth-ready'));
+  }
+  async function finishSignIn(user) {
+    if (!session) throw new Error('Your session could not be saved. Sign in again.');
+    const token = await getAccessToken();
+    session.user = user || session.user;
+    try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch {}
+
+    // Username is an optional feature. Never let a missing secret, stale
+    // PostgREST schema cache, or transient probe failure block email auth/tasks.
+    let readiness = { ready: false };
+    try {
+      const probe = await fetch('/api/auth/username-readiness', {
+        headers: { Authorization: 'Bearer ' + token }, cache: 'no-store'
+      });
+      if (probe.ok) readiness = await probe.json();
+    } catch {}
+    if (readiness.ready !== true) { showSignedIn(user); return; }
+
+    // A separate authenticated status read is required before offering setup.
+    // If the migration becomes unavailable between checks, keep the account usable.
+    let result;
+    try {
+      const response = await fetch('/api/auth/username', {
+        headers: { Authorization: 'Bearer ' + token }, cache: 'no-store'
+      });
+      if (!response.ok) { showSignedIn(user); return; }
+      result = await response.json();
+    } catch { showSignedIn(user); return; }
+    if (result.username) { showSignedIn(user); return; }
+    sessionRevision += 1;
+    gate.hidden = false;
+    app.hidden = true;
+    usernameSetup.hidden = false;
+    form.hidden = true;
+    modeButton.hidden = true;
+    resendButton.hidden = true;
+    if (settingsButton) settingsButton.hidden = true;
+    signOutButton.hidden = false;
+    accountLabel.textContent = 'Signed in';
+    setStatus('Email verified. Choose a username to finish setting up this account.');
+    usernameInput.focus();
   }
   function showSignedOut(message = '', expectedToken = null) {
     // A late 401 from an old request must not sign out a newer session.
@@ -71,6 +139,8 @@
     accountLabel.textContent = '';
     window.dispatchEvent(new CustomEvent('steady-auth-signed-out'));
     form.hidden = false;
+    usernameSetup.hidden = true;
+    modeButton.hidden = false;
     setStatus(message);
     return true;
   }
@@ -80,8 +150,25 @@
     submitButton.textContent = signup ? 'Create account' : 'Sign in';
     modeButton.textContent = signup ? 'Already have an account? Sign in' : 'New here? Create an account';
     document.querySelector('#auth-heading').textContent = signup ? 'Create your account' : 'Welcome back';
+    identityLabel.textContent = signup ? 'Email' : 'Email or username';
+    email.type = signup ? 'email' : 'text';
+    email.autocomplete = signup ? 'email' : 'username';
     password.autocomplete = signup ? 'new-password' : 'current-password';
     password.minLength = signup ? 8 : 1;
+    if (!signup) setVerificationPending(false);
+    else resendButton.hidden = !verificationPending;
+  }
+  function setVerificationPending(pending) {
+    verificationPending = pending;
+    resendButton.hidden = !pending || currentMode !== 'signup';
+  }
+  function cleanAuthCallbackUrl() {
+    const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
+    const query = new URLSearchParams(location.search);
+    const callbackKeys = ['access_token', 'refresh_token', 'token_hash', 'code', 'error', 'error_code', 'error_description'];
+    const hasCallback = callbackKeys.some(key => hash.has(key) || query.has(key));
+    if (hasCallback) history.replaceState(null, '', location.pathname);
+    return { hash, hasCallback };
   }
   async function getAccessToken() {
     if (!session) throw new Error('Please sign in to continue.');
@@ -108,13 +195,21 @@
     return refreshPromise;
   }
   function consumeConfirmationFragment() {
-    if (!location.hash) return false;
-    const params = new URLSearchParams(location.hash.slice(1));
+    if (!location.hash && !location.search) return false;
+    const { hash: params, hasCallback } = cleanAuthCallbackUrl();
+    if (params.has('error') || params.has('error_code') || params.has('error_description')) {
+      setMode('signup');
+      setVerificationPending(true);
+      setStatus('That email link could not be completed. It may have expired or already been used. Sign in, or enter your email to request another confirmation link.', true);
+      return false;
+    }
     const access = params.get('access_token');
     const refresh = params.get('refresh_token');
-    if (!access || !refresh) return false;
+    if (!access || !refresh) {
+      if (hasCallback) setStatus('That email link could not be completed. Sign in or try creating your account again.', true);
+      return false;
+    }
     const saved = saveSession({ access_token: access, refresh_token: refresh, expires_in: params.get('expires_in') || 3600, user: null });
-    history.replaceState(null, '', location.pathname + location.search);
     setStatus(saved ? 'Email confirmed. Signing you in…' : 'Email confirmed, but this browser could not save the session. Please sign in.');
     return saved;
   }
@@ -134,7 +229,7 @@
           const user = await userResponse.json();
           session.user = user;
           try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch {}
-          showSignedIn(user);
+          await finishSignIn(user);
           return;
         } catch {
           if (session) showSignedOut('Please sign in to continue.');
@@ -144,10 +239,10 @@
         try {
           const token = await getAccessToken();
           const res = await fetch(config.supabaseUrl + '/auth/v1/user', { headers: { apikey: config.publishableKey, Authorization: 'Bearer ' + token } });
-          if (res.ok) { const user = await res.json(); session.user = user; showSignedIn(user); return; }
+          if (res.ok) { const user = await res.json(); session.user = user; await finishSignIn(user); return; }
         } catch {}
       }
-      setMode('signin');
+      if (!verificationPending) setMode('signin');
       if (!status.textContent) setStatus('Sign in or create an account to keep your tasks private and synced.');
     } catch (error) {
       setStatus(error.message || 'Could not connect to authentication. Check the hosted setup.', true);
@@ -167,21 +262,85 @@
         const result = await authRequest('signup?redirect_to=' + encodeURIComponent(redirectTo), { email: email.value.trim(), password: password.value });
         if (result.access_token && result.refresh_token) {
           if (!saveSession(result)) throw new Error('Account created, but this browser could not save the session. Sign in again.');
-          showSignedIn(result.user);
+          await finishSignIn(result.user);
         } else {
-          form.reset();
-          setStatus('Account created. Check your email to confirm your address, then sign in. If no email arrives, check the Supabase SMTP setup.');
+          password.value = '';
+          setMode('signup');
+          setVerificationPending(true);
+          setStatus('Account request received. Check your inbox and spam/junk folder for a confirmation link, then return here to sign in. If it does not arrive, request another email below.');
         }
       } else {
-        const result = await authRequest('token?grant_type=password', { email: email.value.trim(), password: password.value });
+        const identifier = email.value.trim();
+        let result;
+        if (identifier.includes('@')) {
+          result = await authRequest('token?grant_type=password', { email: identifier, password: password.value });
+        } else {
+          const response = await fetch('/api/auth/username-login', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: identifier, password: password.value })
+          });
+          result = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            if (response.status === 429) throw new Error('Too many sign-in attempts. Wait a little before trying again.');
+            throw new Error(response.status === 503 ? 'Username sign-in is temporarily unavailable.' : 'That username and password were not accepted.');
+          }
+        }
+        result.auth_method = identifier.includes('@') ? 'email' : 'username';
         if (!saveSession(result)) throw new Error('Could not save your session in this browser. Enable site storage and try again.');
-        showSignedIn(result.user);
+        await finishSignIn(result.user);
       }
       password.value = '';
     } catch (error) { setStatus(error.message || 'Authentication failed. Please try again.', true); }
     finally { submitButton.disabled = false; modeButton.disabled = false; }
   });
-  modeButton.addEventListener('click', () => { setMode(currentMode === 'signin' ? 'signup' : 'signin'); setStatus(''); });
+  usernameForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!usernameInput.reportValidity()) return;
+    usernameSubmit.disabled = true;
+    setStatus('Saving username…');
+    try {
+      const token = await getAccessToken();
+      const response = await fetch('/api/auth/username', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ username: usernameInput.value.trim() })
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        // The feature may have gone offline after readiness passed. Do not
+        // strand an existing authenticated account at the setup screen.
+        if (response.status === 503) { showSignedIn(session?.user); return; }
+        throw new Error(result.error || 'Could not save that username. Try another.');
+      }
+      showSignedIn(session?.user);
+    } catch (error) { setStatus(error.message || 'Could not save your username. Please try again.', true); }
+    finally { usernameSubmit.disabled = false; }
+  });
+  modeButton.addEventListener('click', () => { setMode(currentMode === 'signin' ? 'signup' : 'signin'); setVerificationPending(false); setStatus(''); });
+  resendButton.addEventListener('click', async () => {
+    if (!email.checkValidity()) { email.reportValidity(); return; }
+    resendButton.disabled = true;
+    setStatus('Requesting another confirmation email…');
+    try {
+      const redirectTo = location.origin + location.pathname;
+      await authRequest('resend?redirect_to=' + encodeURIComponent(redirectTo), { type: 'signup', email: email.value.trim() });
+      setStatus('If this address has a pending confirmation, another email should arrive shortly. Check spam/junk too.');
+      let seconds = 30;
+      resendButton.textContent = 'Try resending in ' + seconds + ' seconds';
+      clearInterval(resendTimer);
+      resendTimer = setInterval(() => {
+        seconds -= 1;
+        if (seconds <= 0) {
+          clearInterval(resendTimer);
+          resendTimer = null;
+          resendButton.disabled = false;
+          resendButton.textContent = 'Resend confirmation email';
+        } else resendButton.textContent = 'Try resending in ' + seconds + ' seconds';
+      }, 1000);
+    } catch (error) {
+      setStatus(error.message || 'Could not request another email. Please try again later.', true);
+      resendButton.disabled = false;
+    }
+  });
   signOutButton.addEventListener('click', async () => {
     const token = session?.access_token;
     showSignedOut('You are signed out.');

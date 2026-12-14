@@ -47,6 +47,9 @@ function initSettings() {
   const backgroundFile = document.querySelector('#background-file');
   const backgroundClear = document.querySelector('#background-clear');
   const toneEnabled = document.querySelector('#tone-enabled');
+  const remindersEnabled = document.querySelector('#reminders-enabled');
+  const reminderTone = document.querySelector('#reminder-tone');
+  const reminderPreview = document.querySelector('#reminder-preview');
   const musicInput = document.querySelector('#music-url');
   const musicSave = document.querySelector('#music-save');
   const musicClear = document.querySelector('#music-clear');
@@ -55,6 +58,13 @@ function initSettings() {
   const savedBackground = storage.get(STORAGE_KEYS.background);
   if (validImageDataUrl(savedBackground)) applyBackground(savedBackground);
   if (toneEnabled) toneEnabled.checked = storage.get(STORAGE_KEYS.tone) === 'true';
+  const availableReminderTones = new Set(['soft-chime', 'double-chime', 'rising-notes', 'gentle-pulse', 'bright-bell']);
+  const savedReminderTone = storage.get(STORAGE_KEYS.reminderTone);
+  const selectedReminderTone = availableReminderTones.has(savedReminderTone) ? savedReminderTone : 'soft-chime';
+  if (reminderTone) reminderTone.value = selectedReminderTone;
+  if (remindersEnabled) remindersEnabled.checked = storage.get(STORAGE_KEYS.remindersEnabled) === 'true';
+  if (reminderTone) reminderTone.disabled = !remindersEnabled?.checked;
+  if (reminderPreview) reminderPreview.disabled = !remindersEnabled?.checked;
   savedMusicUrl = validMusicUrl(storage.get(STORAGE_KEYS.music) || '') || '';
   if (musicInput) musicInput.value = savedMusicUrl;
   updateRewardLink();
@@ -121,6 +131,44 @@ function initSettings() {
     if (!storage.set(STORAGE_KEYS.tone, String(toneEnabled.checked))) {
       showSettingsMessage('Tone setting changed, but could not be saved in this browser.');
     } else showSettingsMessage(toneEnabled.checked ? 'Completion tone enabled.' : 'Completion tone disabled.');
+  });
+
+  const updateReminderControls = () => {
+    const enabled = !!remindersEnabled?.checked;
+    if (reminderTone) reminderTone.disabled = !enabled;
+    if (reminderPreview) reminderPreview.disabled = !enabled;
+  };
+  if (remindersEnabled) remindersEnabled.addEventListener('change', () => {
+    if (remindersEnabled.checked) {
+      const tone = reminderTone && availableReminderTones.has(reminderTone.value) ? reminderTone.value : 'soft-chime';
+      if (!storage.set(STORAGE_KEYS.reminderTone, tone) || !storage.set(STORAGE_KEYS.remindersEnabled, 'true')) {
+        remindersEnabled.checked = false;
+        updateReminderControls();
+        showSettingsMessage('Could not save reminder settings on this device; reminders remain off.');
+        return;
+      }
+      if (reminderTone) reminderTone.value = tone;
+      showSettingsMessage('In-app deadline reminders enabled on this device.');
+    } else {
+      if (!storage.set(STORAGE_KEYS.remindersEnabled, 'false')) {
+        remindersEnabled.checked = true;
+        showSettingsMessage('Could not save that change; reminders remain enabled.');
+        return;
+      }
+      showSettingsMessage('In-app deadline reminders disabled.');
+    }
+    updateReminderControls();
+  });
+  if (reminderTone) reminderTone.addEventListener('change', () => {
+    const tone = availableReminderTones.has(reminderTone.value) ? reminderTone.value : 'soft-chime';
+    if (!storage.set(STORAGE_KEYS.reminderTone, tone)) {
+      reminderTone.value = storage.get(STORAGE_KEYS.reminderTone) || 'soft-chime';
+      showSettingsMessage('Could not save the reminder tone on this device.');
+    } else showSettingsMessage('Reminder tone saved on this device.');
+  });
+  if (reminderPreview) reminderPreview.addEventListener('click', async () => {
+    const played = await playReminderTone(reminderTone?.value || 'soft-chime');
+    showSettingsMessage(played ? 'Preview played. If you could not hear it, check the device volume and browser audio settings.' : 'This browser could not play the preview. The in-app alert still works without sound.');
   });
 
   if (musicSave) musicSave.addEventListener('click', () => {
