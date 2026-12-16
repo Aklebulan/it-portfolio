@@ -1,0 +1,30 @@
+# Steady Tasks issue tracker: part 3
+
+## ST-09 — Browser regression: confirmation callback timeout
+
+- **Origin/evidence:** `python tests/e2e_playwright.py` was rerun separately on the local candidate and failed at `tests/e2e_playwright.py:220` waiting for the expired/failed confirmation-link message. An earlier run reached a different `#sign-out` click timeout with the header intercepting pointer events. The tests start their own local mocked app; these failures do not establish hosted behavior. Root cause may be app behavior, test timing, browser state, or environmental interference and has not been established.
+- **Solution:** Capture a sanitized browser trace, console errors and UI state at failure; isolate and reproduce each failing path, fix the verified app/test root cause without weakening assertions, and rerun in a clean sequential environment. Include expiry callback, URL token removal, session isolation, sign-out and stale-request regressions.
+- **Closure evidence:** Repeatable successful full browser runs with artifacts and no hidden console errors; later hosted staging confirmation tests use test accounts. **Status: OPEN.**
+
+## ST-10 — Notification test instability
+
+- **Origin/evidence:** A prior full local run reported an intermittent notification test failure even though an isolated run passed. A later local suite reported 55/55 passing, but one pass does not explain the earlier failure.
+- **Solution:** Preserve the original failure if available; rerun a bounded series, isolate test state, timers, scheduling and mocks, then correct the demonstrated cause. Do not hide failures by retrying until green.
+- **Closure evidence:** A documented root cause and fix, repeated isolated and full-suite passes, and separate hosted notification checks. **Status: OPEN.**
+
+## ST-11 — Hosted username dependencies and isolation unverified
+
+- **Origin/evidence:** Username login needs server-only administrative access and an atomic Upstash Redis limiter; the web blueprint alone does not prove either is configured. The local readiness probe does not attest every schema constraint. Staging account/username behavior has not been end-to-end verified.
+- **Solution:** Provision/verify dedicated staging-only dependencies with least-privilege credentials in private server settings. Keep admin credentials out of client config. Test limiter unavailable/fail-closed behavior, verified-email requirement, uniqueness/races and two-account visibility with disposable accounts.
+- **Closure evidence:** Reviewed hosted tests and logs without tokens; username setup/login cannot cross accounts or bypass verification, and unavailability fails safely. **Status: OPEN.**
+
+## ST-12 — Signup email delivery and callbacks unverified
+
+- **Origin/evidence:** Earlier users reported slow/missing verification mail, including a message in spam; the cause was not established. Local mocked coverage and callback tests do not show live email delivery or correct Supabase redirect/SMTP behavior.
+- **Solution:** Use a dedicated staging email sandbox or approved test mail setup, verify permitted staging redirect URLs and test signup, confirmation, resend and expiry on disposable accounts. Record delivery time and spam outcomes without saving messages containing tokens. Investigate actual provider logs before attributing blame.
+- **Closure evidence:** Repeatable safe delivery and confirmation, correct redirects, generic expired-link handling, and sanitized failure logs. **Status: OPEN.**
+
+
+
+---
+[Issue tracker index](steady-tasks-issue-tracker.md)
