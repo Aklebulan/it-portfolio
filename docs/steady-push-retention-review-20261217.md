@@ -1,0 +1,13 @@
+# Reminder dedupe retention review — 17 December 2026
+
+Status: review only; no policy or application change approved or deployed.
+
+Finding: local send-fence migration drops both cascading foreign keys and disables age cleanup. Entire outbox rows, not only minimal tombstones, remain indefinitely after task, subscription or account deletion. They contain task and subscription UUIDs, deadline, delivery state, timestamps and operational metadata. Push endpoints and keys are in the separate subscription table. Unbounded rows increase storage and leave orphan identifiers.
+
+Candidate recommendation, subject to product decision and implementation/testing: keep a minimal per-task/deadline/subscription dedupe record while both parents exist; cascade removal on actual task/subscription deletion, including account deletion through parent cascades. Do not remove dedupe keys on an arbitrary age alone: an old incomplete task remains eligible and can be queued again. Active and uncertain sends need a safe lifecycle and must not be silently retried. Deletion cannot recall a send already started. A newly assigned subscription ID is a new destination and can receive a reminder; deliberate reuse of deleted IDs loses previous dedupe history. Revocation currently marks the subscription revoked rather than deleting its credentials, a separate retention question.
+
+An alternative is a bounded reminder-lateness window checked at enqueue and immediately before sending, with terminal records deleted only after that window and bounded job finalization. This limits retention but deliberately suppresses reminders that are too old; it requires explicit product approval and tests for races and clock boundaries.
+
+Open product choices: whether reopening a completed task with its same deadline starts a fresh reminder cycle; whether a new browser subscription receives an old overdue reminder; maximum reminder lateness if bounded; and operational review/retention of uncertain sends. Decide backup and provider retention separately; cascades alone do not establish their deletion behavior.
+
+Tests required: task/subscription/account deletion, revoke/reactivate, new subscription, completion/reopen and changing then restoring a deadline, long-lived overdue tasks, sending/deletion races, concurrent workers, and uncertain outcomes. Existing tests cover only some of these and validate the old retain-after-deletion choice. No hosted database or real push was used in this review.
