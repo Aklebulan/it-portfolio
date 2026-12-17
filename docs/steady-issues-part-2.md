@@ -17,6 +17,7 @@
 - **Origin/evidence:** `supabase/migrations/202612140002_phone_web_push.sql` is not safely assumed rerunnable: it creates objects without universal `IF NOT EXISTS`, and no down migration was established. A partial application may make a retry fail or leave an unexpected state.
 - **Solution:** Inspect the exact current staging object and function state first; review a migration/repair approach and rollback using an isolated disposable staging project. Never blindly rerun or drop production objects.
 - **Closure evidence:** Rehearsed first-run, partial-failure handling, schema/grants checks and a reviewed recovery procedure. **Status: OPEN.**
+- **17 December 11:10 EAT local migration rehearsal:** `bash tests/test_prepare_reminder_delivery_forward_migration.sh` passed on disposable local PostgreSQL: expected baseline, owner-isolation fix, same-owner positive control, reapplication, unknown-body rejection and clean ordered chain. This is not staging evidence; the hosted migration ledger/state remain unverified, and no hosted SQL ran. **ST-07 remains OPEN.**
 
 ## ST-08 — Push tables have no listed policies
 
