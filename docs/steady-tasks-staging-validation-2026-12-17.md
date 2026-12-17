@@ -34,3 +34,14 @@
 6. Document evidence, failures, rollback plans and release decisions; keep production unchanged until security, migration, hosted integration and release checks have passed.
 
 This file intentionally contains no credentials, tokens, deploy hooks, personal data, or private service endpoints.
+
+## 2026-12-17 11:10 EAT — read-only service and local regression recheck
+
+- Reopened the Render dashboard for `steady-task-staging` (`srv-dcg4cfff3r2c73alpa60`) in the Staging environment. It points to `Aklebulan/it-portfolio`, branch `staging/steady-tasks-20261214`, with root directory `projects/steady-tasks-web`; the displayed last successful deployment is still `a92f1d7`. The service settings show build command `python -m compileall -q app.py` and start command `python app.py app.py`.
+- Render's Environment page has no environment variables, secret files, or linked environment groups. A live GET of `/api/config` returned HTTP 503. The Supabase dashboard separately confirms the staging project is named `steady-tasks-staging`, project ref `mzhlzendorkjpwmvqvxg`; because Render has no Supabase settings, this does not establish a connection. No key values were copied and no hosted settings were changed.
+- The isolated local candidate checkout is at `ff830226ce188158b73ec291114f66959f18101c` with modified and untracked files. It is not the displayed deployed commit. Reconcile and review actual files before any candidate deployment; matching branch names or commit prefixes do not prove equivalent source.
+- Re-ran the local Python suite: 56 tests passed. The disposable PostgreSQL role/security script and guarded forward-migration script also passed. Their scope is local database behavior and mocked/unit behavior only; the role test explicitly confirms that a `BYPASSRLS`/superuser function owner can bypass forced RLS. These results do not prove hosted grants, Auth behavior, or two-account isolation.
+- The latest recorded read-only database preflight still found no migration ledger and an installed reminder-delivery function matching the original body. That is an unresolved migration-state/security risk, not proof that data was exposed. No SQL was run against staging in this recheck.
+
+**Decision gate:** Do not add Supabase settings to the currently deployed older build or run migrations yet. First reconcile/review the candidate and complete a read-only staging migration/grant preflight; the tasks migration can replace existing policies and the push migration must not be blindly rerun. Then prepare a rollback-safe, staging-only change set and request approval before any hosted configuration, migration, or deployment. Production remains untouched.
+
