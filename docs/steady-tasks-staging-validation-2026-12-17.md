@@ -1,5 +1,4 @@
 # Steady Tasks: staging validation and release log
-
 **Status: BLOCKED. Not approved for production.** This document records the state observed on 17 December 2026 (Africa/Kampala) and prior staging checks. The isolated upgrade has not been deployed to production. Do not use real users or production data for staging.
 
 ## Staging configuration checked
@@ -44,4 +43,9 @@ This file intentionally contains no credentials, tokens, deploy hooks, personal 
 - The latest recorded read-only database preflight still found no migration ledger and an installed reminder-delivery function matching the original body. That is an unresolved migration-state/security risk, not proof that data was exposed. No SQL was run against staging in this recheck.
 
 **Decision gate:** Do not add Supabase settings to the currently deployed older build or run migrations yet. First reconcile/review the candidate and complete a read-only staging migration/grant preflight; the tasks migration can replace existing policies and the push migration must not be blindly rerun. Then prepare a rollback-safe, staging-only change set and request approval before any hosted configuration, migration, or deployment. Production remains untouched.
+## 2026-12-17 11:15 EAT — file-level candidate comparison
 
+- Retrieved the deployed source at full commit `a92f1d7879bbfa8380dab81bf82b68837f9b7b97` and compared the exact Git blob IDs for `app.py`, `static/app-auth.js`, and `reminder_dispatcher/worker.py` with local candidate `ff830226ce188158b73ec291114f66959f18101c`. All three differ: deployed `16ee9c87` / `07192c65` / `6ad63067`; candidate `c99a2525` / `78a9bd2d` / `e07eb700`, respectively. This confirms relevant runtime files are not byte-identical; the candidate includes local authentication and callback changes not present in the deployed source.
+- The candidate checkout has modified and untracked files and no Git remote configured. Its branch label is not evidence of a published or reproducible release revision. No code was pushed or deployed during this comparison.
+
+**Decision gate:** ST-02 remains open. Review the full source diff, resolve the worktree into an exact reviewed candidate, then prepare a staging-only change and rollback plan. Do not add configuration to the older deployed build or run SQL until target, migration state and effects are reviewed and approved.
