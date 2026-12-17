@@ -1,0 +1,141 @@
+--- a/reminder_dispatcher/worker.py
++++ b/reminder_dispatcher/worker.py
+@@ -241,7 +241,8 @@
+     process = context.Process(target=_push_child,
+                               args=(send_conn, settings, subscription, sender),
+                               name="steady-push-send")
+-    deadline = time.monotonic() + deadline_seconds
++    started = time.monotonic()
++    deadline = started + deadline_seconds
+     try:
+         process.start()
+     except Exception:
+@@ -251,34 +252,37 @@
+     send_conn.close()
+ 
+     process.join(max(0.0, deadline - time.monotonic()))
+-    expired = time.monotonic() >= deadline
+-    if process.is_alive():
++    stopped_at_deadline = process.is_alive()
++    if stopped_at_deadline:
+         if _stop_push_process(process):
+             recv_conn.close()
+             raise DeliveryError("push_worker_termination_failed")
+-        recv_conn.close()
+-        raise DeliveryError("push_deadline_exceeded")
+-    if expired:
+-        recv_conn.close()
++        # _stop_push_process has already closed the process object.
++    else:
+         process.close()
+-        raise DeliveryError("push_deadline_exceeded")
+-
+-    exitcode = process.exitcode
+-    try:
+-        result = recv_conn.recv() if recv_conn.poll() else None
++
++    try:
++        envelope = recv_conn.recv() if recv_conn.poll() else None
+     except (EOFError, OSError):
+-        result = None
++        envelope = None
+     finally:
+         recv_conn.close()
+-        process.close()
+-
+-    if exitcode != 0 or not isinstance(result, tuple) or not result:
+-        raise DeliveryError("push_worker_process_error")
+-    if result[0] == "ok":
++
++    # A known provider result takes precedence over when the parent observes it.
++    # Even a late success has already happened and must not be retried merely
++    # because the parent was descheduled. The deadline still bounds join and
++    # initiates termination; without a result, a stopped child is a timeout.
++    result = envelope
++    if not isinstance(result, tuple) or not result:
++        raise DeliveryError("push_deadline_exceeded" if stopped_at_deadline
++                            else "push_worker_process_error")
++    if result == ("ok",):
+         return
+-    if result[0] == "delivery" and len(result) == 4:
++    if (len(result) == 4 and result[0] == "delivery"
++            and isinstance(result[1], str) and re.fullmatch(r"[a-z0-9_]{1,64}", result[1])
++            and isinstance(result[2], bool) and isinstance(result[3], bool)):
+         raise DeliveryError(result[1], result[2], result[3])
+-    if result[0] == "configuration":
++    if result == ("configuration",):
+         raise ConfigurationError("Push delivery configuration is unavailable")
+     raise DeliveryError("push_worker_error")
+ 
+--- a/tests/test_push_worker.py
++++ b/tests/test_push_worker.py
+@@ -110,6 +110,69 @@
+                                          sender=(Exception, _crashing_sender), deadline_seconds=5)
+         self.assertEqual(caught.exception.error_class, 'push_worker_process_error')
+ 
++    def _with_delayed_parent_clock(self, operation):
++        # Simulate the parent being descheduled *after* the child has exited,
++        # without a slow, flaky sleep. The actual child clock is unaffected.
++        import multiprocessing.process
++        original_join = multiprocessing.process.BaseProcess.join
++        real_clock = time.monotonic
++        delayed = [False]
++        def join_then_delay(process, timeout=None):
++            original_join(process, timeout)
++            if not process.is_alive():
++                delayed[0] = True
++        def parent_clock():
++            return real_clock() + (100.0 if delayed[0] else 0.0)
++        with patch.object(multiprocessing.process.BaseProcess, 'join', join_then_delay), \
++             patch.object(worker.time, 'monotonic', parent_clock):
++            return operation()
++
++    def test_completed_success_does_not_retry_when_parent_resumes_late(self):
++        store = Mock()
++        store.claim.return_value = [{'id': 'job-1', 'lease_token': 'lease-1'}]
++        store.prepare.return_value = {'subscription': self.subscription}
++        result = self._with_delayed_parent_clock(
++            lambda: worker.run_once(self.settings, store, sender=(Exception, _valid_payload_sender)))
++        self.assertEqual(result, {'claimed': 1, 'sent': 1, 'suppressed': 0, 'failed': 0})
++        store.finish.assert_called_once_with('job-1', 'lease-1')
++        store.fail.assert_not_called()
++
++    def test_crashed_child_not_misreported_as_timeout_when_parent_resumes_late(self):
++        def send():
++            with self.assertRaises(worker.DeliveryError) as caught:
++                worker.send_web_push_bounded(self.settings, self.subscription,
++                    sender=(Exception, _crashing_sender), deadline_seconds=5)
++            return caught.exception.error_class
++        self.assertEqual(self._with_delayed_parent_clock(send), 'push_worker_process_error')
++
++    def _fake_completed_child(self, envelope, alive=False):
++        context = Mock()
++        receive, send = Mock(), Mock()
++        receive.poll.return_value = True
++        receive.recv.return_value = envelope
++        context.Pipe.return_value = (receive, send)
++        process = context.Process.return_value
++        process.is_alive.return_value = alive
++        return context, process, receive
++
++    def test_malformed_or_absent_result_cannot_be_accepted(self):
++        for envelope in [None, (), 'ok', ('ok', 'extra'), ('delivery', 'bad error', False, False)]:
++            with self.subTest(envelope=envelope):
++                context, _, _ = self._fake_completed_child(envelope)
++                with patch.object(worker.multiprocessing, 'get_context', return_value=context), \
++                     patch.object(worker.time, 'monotonic', side_effect=[100.0, 100.1]):
++                    with self.assertRaises(worker.DeliveryError) as caught:
++                        worker.send_web_push_bounded(self.settings, self.subscription, deadline_seconds=1)
++                self.assertIn(caught.exception.error_class, ('push_worker_process_error', 'push_worker_error'))
++
++    def test_ack_is_preserved_after_stopping_lingering_child(self):
++        context, process, _ = self._fake_completed_child(('ok',), alive=True)
++        with patch.object(worker.multiprocessing, 'get_context', return_value=context), \
++             patch.object(worker.time, 'monotonic', side_effect=[100.0, 100.1]), \
++             patch.object(worker, '_stop_push_process', return_value=False) as stop:
++            worker.send_web_push_bounded(self.settings, self.subscription, deadline_seconds=1)
++        stop.assert_called_once_with(process)
++
+     def test_guarded_transport_blocks_redirects_and_rechecks_target(self):
+         session = worker._guarded_requests_session()
+         try:
