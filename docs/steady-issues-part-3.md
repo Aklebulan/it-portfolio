@@ -11,6 +11,7 @@
 - **Origin/evidence:** A prior full local run reported an intermittent notification test failure even though an isolated run passed. A later local suite reported 55/55 passing, but one pass does not explain the earlier failure.
 - **Solution:** Preserve the original failure if available; rerun a bounded series, isolate test state, timers, scheduling and mocks, then correct the demonstrated cause. Do not hide failures by retrying until green.
 - **Closure evidence:** A documented root cause and fix, repeated isolated and full-suite passes, and separate hosted notification checks. **Status: OPEN.**
+- **17 December local retest:** In `steady-fixed-integrated-20261214` at base `ff83022` with uncommitted candidate changes, `python -m unittest discover -s tests -p 'test_*.py'` ran 56 tests and failed (one failure, one error). `test_bounded_push_success_sends_generic_payload` raised `push_deadline_exceeded`; `test_bounded_push_classifies_abrupt_process_failure_safely` also reported `push_deadline_exceeded` instead of the expected process-error classification. The execution environment may affect child-process scheduling; the cause is not established. No hosted notification was sent. Repeat under a controlled environment, capture process startup and elapsed timing, and investigate before changing the deadline or tests.
 
 ## ST-11 — Hosted username dependencies and isolation unverified
 
