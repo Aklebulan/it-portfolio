@@ -49,3 +49,10 @@ This file intentionally contains no credentials, tokens, deploy hooks, personal 
 - The candidate checkout has modified and untracked files and no Git remote configured. Its branch label is not evidence of a published or reproducible release revision. No code was pushed or deployed during this comparison.
 
 **Decision gate:** ST-02 remains open. Review the full source diff, resolve the worktree into an exact reviewed candidate, then prepare a staging-only change and rollback plan. Do not add configuration to the older deployed build or run SQL until target, migration state and effects are reviewed and approved.
+## 2026-12-17 11:18 EAT — Render auto-deploy gate and empty staging config
+
+- Read the dedicated Render service `steady-task-staging` (`srv-dcg4cfff3r2c73alpa60`) settings without editing them. It tracks `Aklebulan/it-portfolio` on `staging/steady-tasks-20261214`, with root directory `projects/steady-tasks-web` and Auto-Deploy set to `On Commit`. Render states that changes outside the root directory do not trigger auto-deploy. This explains why the documentation-only commits did not replace deployed commit `a92f1d7`. A code commit under the service root is an automatic deployment trigger.
+- The Render Environment page showed no environment variables, secret files, or linked environment groups. A fresh read-only GET to `/api/config` returned HTTP 503 with `The hosted app is not configured yet.`
+- No environment settings, database, application code, or deployment were changed. The new audit note is in `docs/`, outside the Render root, so it did not trigger a service deploy.
+
+**Decision gate:** keep release status **BLOCKED**. Before any code push, prepare the exact reviewed candidate and migration/rollback plan: a push under this root can deploy automatically. Before any hosted setting change or SQL, require explicit approval, confirm the target project in its dashboard, and establish migration state and rollback.
