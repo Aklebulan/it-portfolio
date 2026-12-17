@@ -1,0 +1,9 @@
+# Reminder retention implementation and release review — 17 December 2026
+
+A separate local candidate adds a forward migration restoring cascading task and subscription foreign keys, removing orphan records and compacting sent, suppressed and dead outbox rows. Sending and uncertain rows retain fence/reconciliation metadata. Actual task or subscription deletion removes associated records; account deletion is expected to cascade through both parents and was exercised on a disposable local database. A provider request already started cannot be recalled. The terminal key persists while both parents exist; no age-based cleanup has been implemented in this candidate.
+
+Tests: 70 Python tests passed and disposable PostgreSQL send-fence/retention integration passed. Separate role and ordered migration tests also passed in the local assessment. No real push or hosted database was used. The changes are local only and need independent code review.
+
+The subsequently requested maximum reminder age and later deletion are not yet implemented. A 7-day eligibility limit and 30-day-after-deadline cleanup were proposed as local defaults, not approved for production. Enqueue, prepare and begin must enforce the cutoff; concurrency, old leases, uncertain sends, and late provider acknowledgements need design and testing. Do not claim the current code has that behavior.
+
+Production assessment: not ready. Candidate is local rather than an integrated release; staging configuration and isolation, hosted auth and real push tests, legacy worker inventory/drain, backup and rollback remain unverified. Public production endpoints respond; that is not a security or release validation. No production changes or deployment were made.
