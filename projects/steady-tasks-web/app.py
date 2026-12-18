@@ -68,11 +68,17 @@ def config():
     return base, key
 
 
+class RejectUpstreamRedirects(urllib.request.HTTPRedirectHandler):
+    """Never forward authentication headers or request bodies to a redirect target."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def upstream(method: str, url: str, headers: dict, payload=None):
     body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode()
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+        with urllib.request.build_opener(RejectUpstreamRedirects()).open(req, timeout=TIMEOUT) as response:
             raw = response.read(1_000_001)
             if len(raw) > 1_000_000:
                 raise ApiError(503, "The storage service returned an oversized response.")
@@ -83,12 +89,17 @@ def upstream(method: str, url: str, headers: dict, payload=None):
             except (json.JSONDecodeError, UnicodeDecodeError):
                 raise ApiError(503, "The storage service returned an invalid response.")
     except urllib.error.HTTPError as exc:
-        raw = exc.read(4096)
         try:
-            detail = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            detail = {}
-        return exc.code, detail
+            if 300 <= exc.code < 400:
+                raise ApiError(503, "The storage service returned an unexpected redirect.") from None
+            raw = exc.read(4096)
+            try:
+                detail = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                detail = {}
+            return exc.code, detail
+        finally:
+            exc.close()
     except (urllib.error.URLError, TimeoutError, OSError):
         raise ApiError(503, "The storage service is temporarily unavailable.")
 
