@@ -82,7 +82,8 @@ def valid_endpoint(endpoint: Any) -> bool:
     except ValueError:
         return False
     # Exclude URL userinfo, fragments, explicit ports, IP literals and non-service hosts.
-    if parsed.scheme != "https" or not host or parsed.username or parsed.password or parsed.fragment or port is not None:
+    if (parsed.scheme != "https" or not host or parsed.username or parsed.password
+            or parsed.fragment or port is not None or ":" in parsed.netloc):
         return False
     if not parsed.path.startswith("/") or any(c.isspace() for c in endpoint):
         return False
@@ -109,11 +110,25 @@ def _guarded_requests_session():
     session.trust_env = False
     return session
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects so service-role headers never leave the configured origin."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_rpc_without_redirects(request, timeout):
+    # urllib's default redirect handler forwards custom Authorization/apikey
+    # headers to a redirect target, including another host. RPC endpoints should
+    # be origin-stable, so treat every 3xx as an RPC error instead.
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    return opener.open(request, timeout=timeout)
+
+
 class SupabaseRPC:
-    ALLOWED = {"enqueue_due_reminders", "claim_reminder_jobs", "prepare_reminder_delivery", "finish_reminder_delivery", "fail_reminder_delivery"}
+    ALLOWED = {"enqueue_due_reminders", "claim_reminder_jobs", "prepare_reminder_delivery", "begin_reminder_delivery", "finish_reminder_delivery", "fail_reminder_delivery", "cleanup_expired_reminder_deliveries"}
     def __init__(self, settings: Settings, opener=None):
         self.settings = settings
-        self.opener = opener or urllib.request.urlopen
+        self.opener = opener or _open_rpc_without_redirects
     def call(self, name: str, payload: dict[str, Any]):
         if name not in self.ALLOWED:
             raise ValueError("RPC not allowlisted")
@@ -127,17 +142,20 @@ class SupabaseRPC:
                 if len(raw) > MAX_RESPONSE_BYTES: raise RpcError("RPC response too large")
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as exc:
+            exc.close()
             raise RpcError(f"Supabase RPC HTTP {exc.code}") from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise RpcError("Supabase RPC transport failed") from None
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise RpcError("Supabase RPC returned invalid JSON") from None
     def enqueue(self): return self.call("enqueue_due_reminders", {})
+    def cleanup(self, limit=500): return self.call("cleanup_expired_reminder_deliveries", {"p_limit": limit})
     def claim(self, limit):
         rows = self.call("claim_reminder_jobs", {"p_limit": limit})
         if not isinstance(rows, list): raise RpcError("Invalid claim result")
         return rows
     def prepare(self, job_id, token): return self.call("prepare_reminder_delivery", {"p_job_id": job_id, "p_lease_token": token})
+    def begin(self, job_id, token): return self.call("begin_reminder_delivery", {"p_job_id": job_id, "p_lease_token": token})
     def finish(self, job_id, token): return self.call("finish_reminder_delivery", {"p_job_id": job_id, "p_lease_token": token})
     def fail(self, job_id, token, kind, permanent, revoke):
         return self.call("fail_reminder_delivery", {"p_job_id": job_id, "p_lease_token": token,
@@ -194,7 +212,9 @@ def _push_child(send_conn, settings, subscription, sender):
         # Do not transport exception messages, which may contain endpoint or key data.
         result = ("unexpected",)
     try:
-        send_conn.send(result)
+        # Timestamp completion in the shared monotonic clock domain. This
+        # distinguishes a delayed parent wakeup from provider work past deadline.
+        send_conn.send(("completed", time.monotonic(), result))
     except BaseException:
         pass
     finally:
@@ -240,7 +260,8 @@ def send_web_push_bounded(settings: Settings, subscription: dict[str, Any], send
     process = context.Process(target=_push_child,
                               args=(send_conn, settings, subscription, sender),
                               name="steady-push-send")
-    deadline = time.monotonic() + deadline_seconds
+    started = time.monotonic()
+    deadline = started + deadline_seconds
     try:
         process.start()
     except Exception:
@@ -250,42 +271,66 @@ def send_web_push_bounded(settings: Settings, subscription: dict[str, Any], send
     send_conn.close()
 
     process.join(max(0.0, deadline - time.monotonic()))
-    expired = time.monotonic() >= deadline
-    if process.is_alive():
+    stopped_at_deadline = process.is_alive()
+    if stopped_at_deadline:
         if _stop_push_process(process):
             recv_conn.close()
             raise DeliveryError("push_worker_termination_failed")
-        recv_conn.close()
-        raise DeliveryError("push_deadline_exceeded")
-    if expired:
-        recv_conn.close()
+        # _stop_push_process has already closed the process object.
+    else:
         process.close()
-        raise DeliveryError("push_deadline_exceeded")
 
-    exitcode = process.exitcode
     try:
-        result = recv_conn.recv() if recv_conn.poll() else None
+        envelope = recv_conn.recv() if recv_conn.poll() else None
     except (EOFError, OSError):
-        result = None
+        envelope = None
     finally:
         recv_conn.close()
-        process.close()
 
-    if exitcode != 0 or not isinstance(result, tuple) or not result:
+    # The child timestamps completion in the shared monotonic clock domain.
+    # An on-time result must not be retried because the parent was descheduled;
+    # provider work actually completed past deadline is rejected.
+    if (not isinstance(envelope, tuple) or len(envelope) != 3
+            or envelope[0] != "completed"
+            or isinstance(envelope[1], bool)
+            or not isinstance(envelope[1], (int, float))
+            or not math.isfinite(envelope[1])
+            or not isinstance(envelope[2], tuple)):
+        raise DeliveryError("push_deadline_exceeded" if stopped_at_deadline
+                            else "push_worker_process_error")
+    if envelope[1] > deadline:
+        raise DeliveryError("push_deadline_exceeded")
+    result = envelope[2]
+    if not result:
         raise DeliveryError("push_worker_process_error")
-    if result[0] == "ok":
+    if result == ("ok",):
         return
-    if result[0] == "delivery" and len(result) == 4:
+    if (len(result) == 4 and result[0] == "delivery"
+            and isinstance(result[1], str) and re.fullmatch(r"[a-z0-9_]{1,64}", result[1])
+            and isinstance(result[2], bool) and isinstance(result[3], bool)):
         raise DeliveryError(result[1], result[2], result[3])
-    if result[0] == "configuration":
+    if result == ("configuration",):
         raise ConfigurationError("Push delivery configuration is unavailable")
     raise DeliveryError("push_worker_error")
 
 
 def run_once(settings: Settings, store: SupabaseRPC, batch_size=1, sender=None):
     if not isinstance(batch_size, int) or not 1 <= batch_size <= 100: raise ValueError("batch_size must be 1..100")
+    # Cleanup first. Any cleanup error aborts this tick before enqueue/claim/send.
+    # The DB caps each call at 500 rows and SKIP LOCKED rows return next tick.
+    store.cleanup(500)
     store.enqueue()
     counts = {"claimed": 0, "sent": 0, "suppressed": 0, "failed": 0}
+
+    def record_failure(jid, token, kind, permanent=False, revoke=False):
+        try:
+            acknowledged = store.fail(jid, token, kind, permanent, revoke)
+            if acknowledged is False:
+                LOG.error("push event=fail_ack_unconfirmed")
+        except Exception:
+            # The DB deliberately leaves a sending row parked for manual review.
+            LOG.error("push event=ack_failure")
+
     # Claim only one job at a time. A multi-row claim starts every lease at
     # once, allowing earlier slow deliveries to consume later jobs' lease time.
     for _ in range(batch_size):
@@ -300,25 +345,72 @@ def run_once(settings: Settings, store: SupabaseRPC, batch_size=1, sender=None):
             counts["failed"] += 1; LOG.error("push event=invalid_claim"); continue
         try:
             item = store.prepare(jid, token)
-            if item is None: counts["suppressed"] += 1; continue
+            if item is None:
+                counts["suppressed"] += 1
+                continue
             if not isinstance(item, dict) or set(item) != {"subscription"}:
                 raise DeliveryError("invalid_push_destination", True, True)
-            send_web_push_bounded(settings, item["subscription"], sender=sender)
-            if store.finish(jid, token) is False: raise RpcError("Lease acknowledgement rejected")
-            counts["sent"] += 1
         except DeliveryError as exc:
-            try: store.fail(jid, token, exc.error_class, exc.permanent, exc.revoke_destination)
-            except Exception: LOG.error("push event=ack_failure")
+            record_failure(jid, token, exc.error_class, exc.permanent, exc.revoke_destination)
             counts["failed"] += 1
             LOG.warning("push event=delivery_failure class=%s", exc.error_class)
-        except ConfigurationError:
-            try: store.fail(jid, token, "configuration_error", False, False)
-            except Exception: LOG.error("push event=ack_failure")
-            counts["failed"] += 1; LOG.error("push event=configuration_error")
+            continue
         except Exception:
-            try: store.fail(jid, token, "dispatcher_error", False, False)
-            except Exception: LOG.error("push event=ack_failure")
-            counts["failed"] += 1; LOG.error("push event=unexpected_failure")
+            record_failure(jid, token, "dispatcher_error", False, False)
+            counts["failed"] += 1
+            LOG.error("push event=prepare_failure")
+            continue
+
+        # begin() atomically changes the DB row to sending. Nothing that could
+        # contact the provider may run unless the RPC confirms literal True.
+        try:
+            began = store.begin(jid, token)
+        except Exception:
+            # The request may have committed despite a lost response. Ask the
+            # DB to park it conservatively; never proceed to provider I/O.
+            record_failure(jid, token, "begin_ack_unknown", False, False)
+            counts["failed"] += 1
+            LOG.error("push event=begin_ack_unknown")
+            continue
+        if began is not True:
+            counts["failed"] += 1
+            LOG.warning("push event=begin_rejected")
+            continue
+
+        try:
+            send_web_push_bounded(settings, item["subscription"], sender=sender)
+        except DeliveryError as exc:
+            record_failure(jid, token, exc.error_class, exc.permanent, exc.revoke_destination)
+            counts["failed"] += 1
+            LOG.warning("push event=delivery_failure_after_begin class=%s", exc.error_class)
+            continue
+        except ConfigurationError:
+            record_failure(jid, token, "configuration_error", False, False)
+            counts["failed"] += 1
+            LOG.error("push event=configuration_error_after_begin")
+            continue
+        except Exception:
+            record_failure(jid, token, "dispatcher_error", False, False)
+            counts["failed"] += 1
+            LOG.error("push event=dispatcher_error_after_begin")
+            continue
+
+        # Only a literal True is a confirmed finish. A lost, malformed or
+        # rejected acknowledgement is not success; fail() leaves the sending
+        # delivery uncertain instead of making it eligible for automatic retry.
+        try:
+            finished = store.finish(jid, token)
+        except Exception:
+            record_failure(jid, token, "finish_ack_unknown", False, False)
+            counts["failed"] += 1
+            LOG.error("push event=finish_ack_unknown")
+            continue
+        if finished is not True:
+            record_failure(jid, token, "finish_ack_unknown", False, False)
+            counts["failed"] += 1
+            LOG.error("push event=finish_ack_unconfirmed")
+            continue
+        counts["sent"] += 1
     LOG.info("push tick claimed=%d sent=%d suppressed=%d failed=%d", counts["claimed"], counts["sent"], counts["suppressed"], counts["failed"])
     return counts
 
