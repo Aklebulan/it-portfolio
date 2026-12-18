@@ -111,6 +111,15 @@ class UsernameAuthHttpTests(unittest.TestCase):
         self.assertEqual(rpc[2]["Authorization"], "Bearer " + TOKEN)
         self.assertEqual(self.request("/api/auth/username", "POST", {"username": "bad name"})[0], 400)
 
+    def test_claim_rejects_success_without_matching_rpc_result(self):
+        for result in (None, {}, [], "someone_else", "trent_one"):
+            with self.subTest(result=result):
+                self.mock.side_effect = [(200, self.user), (200, result)]
+                status, data = self.request("/api/auth/username", "POST", {"username": "Trent_One"})
+                self.assertEqual(status, 503)
+                self.assertNotIn("username", data)
+                self.assertIn("Refresh", data["error"])
+
     def test_username_login_proxies_verified_admin_resolution_and_redacts_email_field(self):
         status, data = self.request("/api/auth/username-login", "POST", {"username": "tReNt_One", "password": "correct horse"}, token=None)
         self.assertEqual(status, 200)
@@ -157,14 +166,51 @@ class UsernameAuthHttpTests(unittest.TestCase):
         self.assertEqual(data["error"], "That username and password were not accepted.")
         self.assertEqual(len(self.calls), 3)
         self.assertTrue(self.calls[1][1].endswith("/" + app.UNKNOWN_USERNAME_USER_ID))
-        self.assertEqual(self.calls[-1][3], {"email": "noname@invalid-usernames.invalid", "password": "wrong"})
+        dummy = self.calls[-1][3]
+        self.assertTrue(dummy["email"].startswith("unknown-") and dummy["email"].endswith("@invalid.invalid"))
+        self.assertNotEqual(dummy["password"], "wrong")
         self.assertGreaterEqual(elapsed, app.USERNAME_FAILURE_MIN_SECONDS)
 
-    def test_unverified_username_never_uses_real_email_for_password_grant(self):
+    def test_unverified_username_uses_fresh_dummy_credentials(self):
         self.user = {"id": USER_ID, "email": PRIVATE_EMAIL, "email_confirmed_at": None, "confirmed_at": None}
-        status, _ = self.request("/api/auth/username-login", "POST", {"username": "Trent_One", "password": "pw"}, token=None)
+        status, data = self.request("/api/auth/username-login", "POST", {"username": "Trent_One", "password": "pw"}, token=None)
         self.assertEqual(status, 401)
-        self.assertEqual(self.calls[-1][3], {"email": "trent_one@invalid-usernames.invalid", "password": "pw"})
+        self.assertEqual(data["error"], "That username and password were not accepted.")
+        grant = self.calls[-1][3]
+        self.assertTrue(grant["email"].startswith("unknown-") and grant["email"].endswith("@invalid.invalid"))
+        self.assertNotEqual(grant["email"], PRIVATE_EMAIL)
+        self.assertNotEqual(grant["password"], "pw")
+
+    def test_unknown_and_unverified_dummy_grant_successes_are_always_discarded(self):
+        original_upstream = self.mock.side_effect
+
+        def synthetic_identity_collision(method, url, headers, payload=None):
+            if "/auth/v1/token?grant_type=password" in url:
+                self.calls.append((method, url, dict(headers), payload))
+                return 200, {"access_token": "synthetic-access", "refresh_token": "synthetic-refresh", "user": {"id": "attacker"}}
+            return original_upstream(method, url, headers, payload)
+
+        self.mock.side_effect = synthetic_identity_collision
+        cases = [
+            ("NoName", "unknown-pass"),
+            ("Trent_One", "unverified-pass"),
+        ]
+        dummy_grants = []
+        for username, password in cases:
+            self.calls.clear()
+            if username == "Trent_One":
+                self.user = {"id": USER_ID, "email": PRIVATE_EMAIL, "email_confirmed_at": None, "confirmed_at": None}
+            status, data = self.request("/api/auth/username-login", "POST", {"username": username, "password": password}, token=None)
+            self.assertEqual(status, 401)
+            self.assertEqual(data, {"error": "That username and password were not accepted."})
+            self.assertNotIn("access_token", data)
+            self.assertEqual(len(self.calls), 3)
+            grant = self.calls[-1][3]
+            self.assertTrue(grant["email"].startswith("unknown-") and grant["email"].endswith("@invalid.invalid"))
+            self.assertNotEqual(grant["password"], password)
+            dummy_grants.append(grant)
+        self.assertNotEqual(dummy_grants[0]["email"], dummy_grants[1]["email"])
+        self.assertNotEqual(dummy_grants[0]["password"], dummy_grants[1]["password"])
 
     def test_username_login_fails_closed_when_distributed_limiter_is_unconfigured(self):
         with patch.dict(os.environ, {"UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": ""}):
@@ -183,8 +229,13 @@ class UsernameAuthHttpTests(unittest.TestCase):
             self.assertIn("INCR", payload[1])
             self.assertIn("TTL", payload[1])
             self.assertIn("EXPIRE", payload[1])
+            # Once a username bucket is exhausted, repeated requests for that
+            # one name must not consume the app-wide spray budget too.
+            self.assertIn("name_count<=tonumber(ARGV[2])", payload[1])
+            self.assertIn("redis.call('GET',KEYS[2])", payload[1])
             self.assertEqual(payload[2], "2")
-            self.assertEqual(len(payload), 6)
+            self.assertEqual(len(payload), 7)
+            self.assertEqual(payload[6], str(app.LOGIN_USERNAME_MAX_ATTEMPTS))
             self.assertNotIn("Trent_One", json.dumps(payload))
             self.assertEqual(payload[4], "steady:username-login:global")
             self.assertEqual(payload[5], str(app.LOGIN_WINDOW_SECONDS))

@@ -228,7 +228,9 @@ async def main():
         assert await confirmation_page.evaluate("location.hash") == ""
         assert "callback-access" not in await confirmation_page.evaluate("location.href")
         assert "callback-refresh" not in await confirmation_page.evaluate("location.href")
-        assert await confirmation_page.locator("#account-label").inner_text() == "confirmed@example.test"
+        assert await confirmation_page.locator("#account-label").inner_text() == "Signed in"
+        assert await confirmation_page.locator("#welcome-message").inner_text() == "Welcome, confirmed_user"
+        assert "confirmed@example.test" not in await confirmation_page.locator("body").inner_text()
         await confirmation_page.close()
 
         await page.locator("#auth-mode").click()
@@ -237,7 +239,8 @@ async def main():
             await page.locator("#auth-password").fill("mock-password-123")
             await page.locator("#auth-submit").click()
             await page.locator("#app-content").wait_for(state="visible")
-            await page.locator("#account-label").get_by_text(email).wait_for()
+            assert await page.locator("#account-label").inner_text() == "Signed in"
+            assert email not in await page.locator("body").inner_text(), "active account UI must not display email"
             await page.wait_for_function("document.querySelectorAll('#task-list article').length >= 0")
             await page.wait_for_timeout(80)
 
@@ -319,11 +322,13 @@ async def main():
         await page.locator("#sign-out").click()
         await page.locator("#auth-gate").wait_for(state="visible")
         await sign_in("trent-b@example.test")
-        assert await page.locator("#account-label").inner_text() == "trent-b@example.test"
+        assert await page.locator("#account-label").inner_text() == "Signed in"
+        assert "trent-b@example.test" not in await page.locator("body").inner_text()
         assert await page.locator("#task-list article").count() == 0
         await page.wait_for_timeout(850)
         assert await page.locator("#app-content").is_visible(), "stale account 401 incorrectly signed out new user"
-        assert await page.locator("#account-label").inner_text() == "trent-b@example.test"
+        assert await page.locator("#account-label").inner_text() == "Signed in"
+        assert "trent-b@example.test" not in await page.locator("body").inner_text()
 
         # Exercise a real refresh in flight, then sign out before Supabase responds.
         delayed_refresh["enabled"] = True

@@ -102,6 +102,8 @@ async def main():
             await page.locator("#auth-submit").click()
             await page.locator("#app-content").wait_for(state="visible")
             assert await page.locator("#username-setup").is_hidden(), "unconfigured username feature must not gate email-auth users"
+            assert await page.locator("#account-label").inner_text() == "Signed in"
+            assert EMAIL not in await page.locator("body").inner_text(), "active email-auth UI must not display the email"
             await page.locator("#sign-out").click()
 
             # Simulate all username prerequisites and the migration becoming ready.
@@ -116,6 +118,9 @@ async def main():
             await page.locator("#app-content").wait_for(state="visible")
             await page.wait_for_timeout(150)
             assert claimed[EMAIL] == "Trent_One"
+            assert await page.locator("#welcome-message").inner_text() == "Welcome, Trent_One"
+            assert await page.locator("#account-label").inner_text() == "Signed in"
+            assert EMAIL not in await page.locator("body").inner_text(), "username setup completion must not reveal the email"
 
             username_context = await browser.new_context()
             await username_context.route("**/*", route_all)
@@ -128,11 +133,15 @@ async def main():
             await username_page.wait_for_timeout(150)
             assert len(username_login_bodies) == 1
             assert username_login_bodies[0] == {"username": "trent_one", "password": "mock-password-123"}
-            assert await username_page.locator("#account-label").inner_text() == "Signed in", "username login UI must not reveal private email"
+            assert await username_page.locator("#account-label").inner_text() == "Signed in", "username login must use a neutral account label"
+            assert await username_page.locator("#welcome-message").inner_text() == "Welcome, Trent_One"
+            assert EMAIL not in await username_page.locator("body").inner_text(), "username login UI must not reveal private email"
             await username_page.evaluate("""() => { const key = 'steady-tasks-hosted-auth-v1'; const session = JSON.parse(localStorage.getItem(key)); delete session.auth_method; localStorage.setItem(key, JSON.stringify(session)); }""")
             await username_page.reload(wait_until="domcontentloaded")
             await username_page.locator("#app-content").wait_for(state="visible")
-            assert await username_page.locator("#account-label").inner_text() == "Signed in", "legacy username session must stay email-free after reload"
+            assert await username_page.locator("#account-label").inner_text() == "Signed in", "legacy username session must keep neutral account label after reload"
+            assert await username_page.locator("#welcome-message").inner_text() == "Welcome, Trent_One"
+            assert EMAIL not in await username_page.locator("body").inner_text(), "restored username session must not reveal private email"
             await username_page.close()
             await username_context.close()
 
@@ -144,7 +153,13 @@ async def main():
             await email_page.locator("#auth-password").fill("mock-password-123")
             await email_page.locator("#auth-submit").click()
             await email_page.locator("#app-content").wait_for(state="visible")
-            assert await email_page.locator("#account-label").inner_text() == EMAIL, "email sign-in must remain supported"
+            assert await email_page.locator("#account-label").inner_text() == "Signed in", "email auth must use a neutral account label"
+            assert await email_page.locator("#welcome-message").inner_text() == "Welcome, Trent_One"
+            assert EMAIL not in await email_page.locator("body").inner_text(), "email sign-in must not display the email"
+            await email_page.reload(wait_until="domcontentloaded")
+            await email_page.locator("#app-content").wait_for(state="visible")
+            assert await email_page.locator("#welcome-message").inner_text() == "Welcome, Trent_One", "email-auth session restoration must retain username display"
+            assert EMAIL not in await email_page.locator("body").inner_text(), "restored email-auth session must not display the email"
             await email_context.close()
             assert not errors, "browser errors: " + " | ".join(errors)
             await browser.close()
