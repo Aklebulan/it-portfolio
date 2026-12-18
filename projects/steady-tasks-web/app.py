@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -30,7 +31,7 @@ TASK_FIELDS = "id,title,created_at,deadline,completed_at"
 USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{2,19}$")
 LOGIN_WINDOW_SECONDS = 900
 LOGIN_USERNAME_MAX_ATTEMPTS = 10
-LOGIN_GLOBAL_MAX_ATTEMPTS = 600
+LOGIN_SOURCE_MAX_ATTEMPTS = 600
 UNKNOWN_USERNAME_USER_ID = "00000000-0000-4000-8000-000000000000"
 USERNAME_FAILURE_MIN_SECONDS = 0.20
 MAX_CONCURRENT_REQUESTS = 32
@@ -167,13 +168,128 @@ def clean_username(value):
     return value
 
 
-def distributed_login_rate_limited(username):
-    """Atomically enforce shared account and global limits; fail closed on Redis errors.
+def login_ip_trust_config():
+    """Validate explicit source-IP trust settings; there is no implicit mode."""
+    mode = os.environ.get("LOGIN_CLIENT_IP_MODE", "").strip().lower()
+    if mode == "socket":
+        return mode, None, []
+    if mode == "render_cf_connecting_ip":
+        # Render's official hosting guidance identifies CF-Connecting-IP as
+        # the visitor address forwarded by its Cloudflare edge. This mode is
+        # specific to a public Render web service; do not use behind another
+        # proxy or outside Render. Cloudflare replaces this header at ingress.
+        return mode, "CF-Connecting-IP", []
+    if mode != "proxy_header":
+        raise ApiError(503, "Username sign-in is not configured yet.")
+    header = os.environ.get("LOGIN_TRUSTED_CLIENT_IP_HEADER", "").strip()
+    cidr_text = os.environ.get("LOGIN_TRUSTED_PROXY_CIDRS", "").strip()
+    if not header or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", header) or not cidr_text:
+        raise ApiError(503, "Username sign-in is not configured yet.")
+    try:
+        trusted_networks = [ipaddress.ip_network(item.strip(), strict=False)
+                            for item in cidr_text.split(",") if item.strip()]
+    except ValueError:
+        raise ApiError(503, "Username sign-in is not configured yet.") from None
+    if not trusted_networks:
+        raise ApiError(503, "Username sign-in is not configured yet.")
+    return mode, header, trusted_networks
 
-    The socket peer is a Render proxy address, not a visitor identity. Forwarded
-    headers are intentionally ignored. A shared global bucket caps sprays over
-    many names; the per-username bucket prevents concentrated guessing. Username
-    keys are HMACed so Redis keys don't expose submitted account names.
+
+def trusted_login_client_ip(handler):
+    """Resolve source only from the TCP peer or a verified trusted proxy.
+
+    `socket` is correct only when the app is directly exposed. `proxy_header`
+    trusts a configured header only from configured proxy CIDRs; that proxy must
+    overwrite the header with one canonical IP, not append values. Caller-provided
+    X-Forwarded-For or other headers are never a fallback.
+    """
+    mode, header, trusted_networks = login_ip_trust_config()
+    if not handler.client_address:
+        raise ApiError(503, "Username sign-in is temporarily unavailable.")
+    if mode == "socket":
+        address = handler.client_address[0]
+    elif mode == "render_cf_connecting_ip":
+        values = handler.headers.get_all(header, [])
+        if len(values) != 1:
+            raise ApiError(503, "Username sign-in is temporarily unavailable.")
+        address = values[0]
+        if not address or address != address.strip() or "," in address:
+            raise ApiError(503, "Username sign-in is temporarily unavailable.")
+    else:
+        try:
+            peer = ipaddress.ip_address(handler.client_address[0])
+        except ValueError:
+            raise ApiError(503, "Username sign-in is temporarily unavailable.") from None
+        if not any(peer in network for network in trusted_networks):
+            raise ApiError(503, "Username sign-in is temporarily unavailable.")
+        # HTTPMessage.get() returns only the first value, so reject repeated
+        # fields explicitly rather than trusting one of several possible values.
+        values = handler.headers.get_all(header, [])
+        if len(values) != 1:
+            raise ApiError(503, "Username sign-in is temporarily unavailable.")
+        address = values[0]
+        # Dedicated proxy headers must be a single literal address. Reject lists,
+        # ports, whitespace, hostnames, and ambiguous forwarding chains.
+        if not address or address != address.strip() or "," in address:
+            raise ApiError(503, "Username sign-in is temporarily unavailable.")
+    try:
+        return str(ipaddress.ip_address(address))
+    except ValueError:
+        raise ApiError(503, "Username sign-in is temporarily unavailable.") from None
+
+
+def username_challenge_config():
+    """Require complete Turnstile settings before username auth is enabled."""
+    site_key = os.environ.get("TURNSTILE_SITE_KEY", "").strip()
+    secret = os.environ.get("TURNSTILE_SECRET_KEY", "").strip()
+    hostname = os.environ.get("USERNAME_CHALLENGE_HOSTNAME", "").strip().lower()
+    if (not site_key or len(site_key) > 256 or not secret or len(secret) > 2048
+            or not hostname or len(hostname) > 253
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", hostname)
+            or ".." in hostname):
+        raise ApiError(503, "Username sign-in is not configured yet.")
+    return site_key, secret, hostname
+
+
+def verify_username_challenge(token, client_ip):
+    """Verify a single-use Cloudflare Turnstile assertion server-side."""
+    _site_key, secret, expected_hostname = username_challenge_config()
+    if not isinstance(token, str) or not token or len(token) > 2048:
+        raise ApiError(401, "Complete the security check and try again.")
+    payload = urllib.parse.urlencode({
+        "secret": secret,
+        "response": token,
+        "remoteip": client_ip,
+    }).encode("ascii")
+    request = urllib.request.Request(
+        "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+        data=payload,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            raw = response.read(65537)
+            if len(raw) > 65536 or response.status != 200:
+                raise ApiError(503, "Username sign-in is temporarily unavailable.")
+            result = json.loads(raw)
+    except ApiError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError):
+        raise ApiError(503, "Username sign-in is temporarily unavailable.") from None
+    if (not isinstance(result, dict) or result.get("success") is not True
+            or result.get("hostname") != expected_hostname
+            or result.get("action") != "username_login"):
+        raise ApiError(401, "Complete the security check and try again.")
+    return True
+
+
+def distributed_login_rate_limited(username, client_ip):
+    """Atomically limit per (username, trusted source IP) and per source IP.
+
+    There is deliberately no shared all-customer bucket: exhausting a source
+    cannot lock out unrelated visitors. IP and username fragments are HMACed so
+    Redis keys do not expose user-submitted identifiers or network addresses.
     """
     endpoint = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
     token = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
@@ -185,31 +301,32 @@ def distributed_login_rate_limited(username):
     if (not token or len(token) > 4096 or parsed is None or parsed.scheme != "https"
             or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment):
         raise ApiError(503, "Username sign-in is not configured yet.")
+    try:
+        client_ip = str(ipaddress.ip_address(client_ip))
+    except ValueError:
+        raise ApiError(503, "Username sign-in is temporarily unavailable.") from None
+    source_digest = hmac.new(token.encode(), ("source-ip:" + client_ip).encode(), hashlib.sha256).hexdigest()
     name_digest = hmac.new(token.encode(), ("username:" + username.lower()).encode(), hashlib.sha256).hexdigest()
-    # One Lua execution makes the counters indivisible. Repair missing TTLs too,
-    # so a stray persistent key cannot permanently lock auth. A name already
-    # over its threshold still gets rejected, but further repeats do not drain
-    # the shared spray budget and lock out unrelated usernames.
+    pair_digest = hmac.new(token.encode(), (source_digest + ":" + name_digest).encode(), hashlib.sha256).hexdigest()
+    # One Lua execution keeps both counters atomic. Repair missing TTLs so a
+    # persistent key cannot permanently block a source or username/source pair.
     script = (
-        "local name_count=redis.call('INCR',KEYS[1]); "
-        "if name_count==1 or redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; "
-        "local global_count; "
-        "if name_count<=tonumber(ARGV[2]) then "
-        "global_count=redis.call('INCR',KEYS[2]); "
-        "if global_count==1 or redis.call('TTL',KEYS[2])<0 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; "
-        "else global_count=tonumber(redis.call('GET',KEYS[2]) or '1'); end; "
-        "return {name_count,global_count}"
+        "local pair_count=redis.call('INCR',KEYS[1]); "
+        "if pair_count==1 or redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; "
+        "local source_count=redis.call('INCR',KEYS[2]); "
+        "if source_count==1 or redis.call('TTL',KEYS[2])<0 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; "
+        "return {pair_count,source_count}"
     )
     status, result = upstream("POST", endpoint, {
         "Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"
-    }, ["EVAL", script, "2", "steady:username-login:name:" + name_digest,
-        "steady:username-login:global", str(LOGIN_WINDOW_SECONDS), str(LOGIN_USERNAME_MAX_ATTEMPTS)])
+    }, ["EVAL", script, "2", "steady:username-login:pair:" + pair_digest,
+        "steady:username-login:source:" + source_digest, str(LOGIN_WINDOW_SECONDS)])
     counts = result.get("result") if isinstance(result, dict) else None
     if (status != 200 or not isinstance(counts, list) or len(counts) != 2
             or any(type(count) is not int or count < 1 for count in counts)):
         raise ApiError(503, "Username sign-in is temporarily unavailable.")
-    name_count, global_count = counts
-    return name_count > LOGIN_USERNAME_MAX_ATTEMPTS or global_count > LOGIN_GLOBAL_MAX_ATTEMPTS
+    pair_count, source_count = counts
+    return pair_count > LOGIN_USERNAME_MAX_ATTEMPTS or source_count > LOGIN_SOURCE_MAX_ATTEMPTS
 
 
 def username_feature_config():
@@ -221,6 +338,9 @@ def username_feature_config():
     """
     base, public_key = config()
     service_key = private_service_key()
+    # Do not advertise setup/readiness if login cannot apply its abuse controls.
+    login_ip_trust_config()
+    username_challenge_config()
     redis_url = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
     redis_token = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
     try:
@@ -317,11 +437,13 @@ def username_login(handler, obj):
     password = obj.get("password")
     if not isinstance(password, str) or not password or len(password) > 256:
         raise ApiError(400, "Enter a valid username and password.")
-    # Apply the shared limiter before schema probes and account lookups, so
-    # blocked attempts do not continue to consume Supabase resources. Forwarded
-    # headers are not a trusted source of visitor identity.
-    if distributed_login_rate_limited(username):
+    # Resolve a trusted network source before Redis or any account lookup. If
+    # deployment has not established proxy trust, fail closed rather than using
+    # the shared proxy peer or an untrusted forwarded header.
+    client_ip = trusted_login_client_ip(handler)
+    if distributed_login_rate_limited(username, client_ip):
         raise ApiError(429, "Too many sign-in attempts. Wait before trying again.")
+    verify_username_challenge(obj.get("challenge_token"), client_ip)
     # Fail closed for this feature if any secret, limiter, table, or RPC
     # prerequisite is absent. The email-auth/task paths do not use this gate.
     base, public_key, service_key = username_feature_config()
@@ -471,7 +593,13 @@ class Handler(BaseHTTPRequestHandler):
                 vapid_public_key = os.environ.get("VAPID_PUBLIC_KEY", "").strip()
                 if not re.fullmatch(r"[A-Za-z0-9_-]{80,100}", vapid_public_key):
                     vapid_public_key = ""
-                return self.json_response(200, {"supabaseUrl": base, "publishableKey": key, "vapidPublicKey": vapid_public_key})
+                try:
+                    challenge_site_key, _secret, _hostname = username_challenge_config()
+                except ApiError:
+                    challenge_site_key = ""
+                return self.json_response(200, {"supabaseUrl": base, "publishableKey": key,
+                                                "vapidPublicKey": vapid_public_key,
+                                                "usernameChallengeSiteKey": challenge_site_key})
             except ApiError as exc:
                 return self.json_response(exc.status, {"error": exc.message})
         if path == "/api/auth/username-readiness":

@@ -47,7 +47,10 @@ def serve_static(handler, path, static):
         if configured_port:
             host += ":" + str(configured_port)
         connect_src += " https://" + host
-    policy = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src " + connect_src + "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    challenge_origin = " https://challenges.cloudflare.com"
+    policy = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+              "script-src 'self'" + challenge_origin + "; connect-src " + connect_src + challenge_origin +
+              "; frame-src" + challenge_origin + "; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
     handler.send_header("Content-Security-Policy", policy)
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
