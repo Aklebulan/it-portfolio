@@ -1,3 +1,7 @@
+# steady-tasks-issue-tracker.md
+
+https://raw.githubusercontent.com/Aklebulan/it-portfolio/staging/steady-tasks-20261214/docs/steady-tasks-issue-tracker.md
+
 # Steady Tasks issue tracker
 
 Release status: **BLOCKED**. Each issue has evidence, origin, solution, status and closure criteria. No credentials are included.
@@ -20,10 +24,15 @@ Production stays unchanged until security, migration, staging and release checks
 - Closure requires reviewing and integrating both candidates, verifying staging dependencies and database isolation, passing browser and real-device push tests, and verifying username selection and username/email login. Do not deploy the upgrade or claim delivery works until these checks pass. Production is unchanged.
 
 ## 18 December 2026: full username test and staging release gate
-- Origin: Trent requested full username testing and staging deployment only after it works; production must remain unchanged. Isolated combined candidate is at `steady-username-fulltest` based on `c972ce5`. It is uncommitted and not deployed.
+- Origin: Trent requested full username testing and staging deployment only after it works; production must remain unchanged. Isolated combined candidate is at steady-username-fulltest based on c972ce5. It is uncommitted and not deployed.
 - Evidence: 56 Python tests passed, six deterministic frontend VM tests passed, and 10 Chromium assertions passed using the actual auth script with mocked Supabase/API responses and a simplified test DOM. A fresh disposable PostgreSQL test passed 12 permission, verification, ownership, RLS and uniqueness checks; one of two simultaneous case-insensitive claims succeeded. These do not prove hosted account flows.
-- Read-only staging database inspection: the username table and claim function are present with forced RLS, own-row read policy, required constraints and restricted function permissions. Project reference matched staging; the dashboard labels its default branch `main PRODUCTION`. No hosted database records or settings were changed.
+- Read-only staging database inspection: the username table and claim function are present with forced RLS, own-row read policy, required constraints and restricted function permissions. Project reference matched staging; the dashboard labels its default branch main PRODUCTION. No hosted database records or settings were changed.
 - Security: the integrated candidate uses random dummy credentials for unknown/unverified names and rejects apparent dummy-auth success. A newly added local check rejects a 2xx claim RPC result that does not match the requested username; an uncertain result tells the user to refresh before retrying. The shared login limiter remains vulnerable to denial-of-service against the app-wide and per-username quotas; needs mitigation/release review.
 - Status BLOCKED: authenticated hosted username readiness, live verified-user setup and username/email sign-in, Render staging service credentials/configuration, release/rollback plan and post-deploy smoke test remain unverified. Local browser tests use mocks. Do not deploy production or claim the feature is live; do not deploy staging until the outstanding safety gates are cleared.
 
-- Follow-up Render staging inspection: service `steady-task-staging` tracks `staging/steady-tasks-20261214` and currently runs `c972ce5`. The visible Environment Variables list contains only `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`, with no linked environment groups. No server-only Supabase service key or Redis environment variables are configured there; the username readiness gate will not pass as configured. No settings or deployments changed.
+- Follow-up Render staging inspection: service steady-task-staging tracks staging/steady-tasks-20261214 and currently runs c972ce5. The visible Environment Variables list contains only SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY, with no linked environment groups. No server-only Supabase service key or Redis environment variables are configured there; the username readiness gate will not pass as configured. No settings or deployments changed.
+
+## 18 December 2026: isolated limiter follow-up
+- Evidence: staging /api/config returns the expected isolated Supabase project URL. The isolated local candidate's limiter adjustment prevents a locked username from draining the shared global rate bucket; 56 local Python tests passed after this adjustment. Tests are mocked local evidence only, not a deployed or hosted-flow verification.
+- Remaining security risk: per-name lockout remains, and distributed global spray can still cause denial of service. The limiter adjustment mitigates one interaction; it does not resolve the broader risk.
+- Status BLOCKED: no username update has been deployed. Staging Redis/Upstash access and a real user flow are not established. Do not treat the staging config response or mocked tests as sign-in validation. Production remains unchanged; no hosting configuration or application deployment was changed.
