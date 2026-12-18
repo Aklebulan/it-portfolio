@@ -5,6 +5,7 @@
 - **Origin/evidence:** Staging catalog queries showed relevant tables, but the Supabase migration ledger relation was absent. A table's existence or an absent ledger does not prove complete or correct migrations. Full preflight execution was not confirmed.
 - **Solution:** Manually confirm the staging project, capture catalog schema, policies, grants, function signatures/security and migration history, and compare to the reviewed migration files. Review and run the read-only preflight only on the verified staging target; inspect notices/results and fill coverage gaps. It reports via notices rather than failing the SQL command, its text-based predicate/search-path checks are not semantic proof, and it does not establish the project identity itself.
 - **Closure evidence:** Reviewed catalog evidence, discrepancies resolved by a reviewed staging-only plan, migration state documented, and behavioral access tests pass. **Status: OPEN.**
+- **18 December 2026 update:** Staging catalog findings show the username-related objects present but no migration ledger; the service role lacks `SELECT` and has an excessive `TRUNCATE` grant. A local-only migration proposal revokes all table privileges and grants only `SELECT`; its disposable PostgreSQL 17 test passed. It has not been applied to hosted staging. Verify exact hosted grants and migration history before any change; ST-05 remains OPEN.
 
 ## ST-06 — Task migration can replace existing policies
 
