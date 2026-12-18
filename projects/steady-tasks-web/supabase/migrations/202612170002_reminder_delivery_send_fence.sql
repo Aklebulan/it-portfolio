@@ -4,9 +4,11 @@
 -- reclaimed; expiry changes it to uncertain for review, not to retry. This can
 -- miss a reminder when a process dies after the transition but before sending,
 -- intentionally preferring no automatic duplicate over guaranteed delivery.
--- Sent/suppressed/dead dedupe rows are kept indefinitely. Their task and
--- subscription UUIDs are retained even after deletion so recreating the same
--- IDs cannot accidentally make an old reminder eligible a second time.
+-- Keep the existing task/subscription CASCADE foreign keys in force throughout
+-- this migration. Parent deletion removes associated dedupe rows; missing or
+-- altered constraints fail closed before any migration changes are applied.
+
+begin;
 
 do $preflight$
 declare
@@ -40,24 +42,27 @@ begin
     raise exception 'refusing send-fence migration: unexpected outbox states: %', v_bad_states;
   end if;
 
-  -- These two original cascading foreign keys would erase dedupe receipts on
-  -- task/subscription deletion. Drop only the known baseline constraints; an
-  -- unexpected definition with one of those names fails closed.
+  -- Both exact, validated, single-column CASCADE constraints must already be
+  -- present. Keep them in force: dropping either here creates a data-integrity
+  -- and privacy gap if a later migration fails.
   select count(*) into v_constraint_count
   from pg_constraint c
   where c.conrelid='public.reminder_outbox'::regclass
     and c.conname in ('reminder_outbox_task_id_fkey','reminder_outbox_destination_id_fkey');
   select count(*) into v_expected_constraint_count
   from pg_constraint c
-  join pg_attribute a on a.attrelid=c.conrelid and a.attnum=c.conkey[1]
+  join pg_attribute child on child.attrelid=c.conrelid and child.attnum=c.conkey[1]
+  join pg_attribute parent on parent.attrelid=c.confrelid and parent.attnum=c.confkey[1]
   where c.conrelid='public.reminder_outbox'::regclass
-    and c.contype='f' and c.confdeltype='c'
-    and ((c.conname='reminder_outbox_task_id_fkey' and a.attname='task_id'
-          and c.confrelid='public.tasks'::regclass)
-      or (c.conname='reminder_outbox_destination_id_fkey' and a.attname='destination_id'
-          and c.confrelid='public.reminder_push_subscriptions'::regclass));
-  if v_constraint_count <> v_expected_constraint_count then
-    raise exception 'refusing send-fence migration: outbox deletion constraints differ from the expected cascading baseline';
+    and c.contype='f' and c.convalidated and not c.condeferrable
+    and array_length(c.conkey,1)=1 and array_length(c.confkey,1)=1
+    and c.confdeltype='c'
+    and ((c.conname='reminder_outbox_task_id_fkey' and child.attname='task_id'
+          and c.confrelid='public.tasks'::regclass and parent.attname='id')
+      or (c.conname='reminder_outbox_destination_id_fkey' and child.attname='destination_id'
+          and c.confrelid='public.reminder_push_subscriptions'::regclass and parent.attname='id'));
+  if v_constraint_count<>2 or v_expected_constraint_count<>2 then
+    raise exception 'refusing send-fence migration: outbox deletion constraints must be the validated task/subscription CASCADE pair';
   end if;
   select count(*) into v_unexpected_constraint_count
   from pg_constraint c
@@ -65,7 +70,7 @@ begin
     and (c.conkey && array[(select a.attnum from pg_attribute a where a.attrelid=c.conrelid and a.attname='task_id')]::smallint[]
       or c.conkey && array[(select a.attnum from pg_attribute a where a.attrelid=c.conrelid and a.attname='destination_id')]::smallint[])
     and c.conname not in ('reminder_outbox_task_id_fkey','reminder_outbox_destination_id_fkey');
-  if v_unexpected_constraint_count <> 0 then
+  if v_unexpected_constraint_count<>0 then
     raise exception 'refusing send-fence migration: unexpected foreign key on an outbox dedupe-key column';
   end if;
 
@@ -99,13 +104,8 @@ alter table public.reminder_outbox
   add constraint reminder_outbox_state_check
   check (state in ('pending','leased','retry','sending','uncertain','sent','suppressed','dead'));
 
-alter table public.reminder_outbox
-  drop constraint if exists reminder_outbox_task_id_fkey;
-alter table public.reminder_outbox
-  drop constraint if exists reminder_outbox_destination_id_fkey;
-
 comment on table public.reminder_outbox is
-  'Reminder queue and durable dedupe ledger. Terminal rows are not age-deleted; task/subscription UUIDs remain as tombstones after deletion.';
+  'Reminder queue and durable dedupe ledger. Terminal rows are not age-deleted; task/subscription deletion cascades to their outbox rows.';
 comment on column public.reminder_outbox.state is
   'sending is a provider-call fence and is never reclaimed; uncertain requires operator review and is never automatically retried.';
 
@@ -262,3 +262,5 @@ begin
   end loop;
 end
 $postflight$;
+
+commit;

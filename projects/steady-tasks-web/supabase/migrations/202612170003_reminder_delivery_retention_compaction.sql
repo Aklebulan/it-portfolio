@@ -8,6 +8,14 @@
 
 begin;
 
+-- Serialize with parent deletion, worker RPCs, and outbox writers throughout
+-- orphan checks, cleanup, FK verification/controlled repair, and postflight.
+-- Parent tables are locked first to follow FK/cascade order. Busy databases
+-- abort on timeout.
+set local lock_timeout = '10s';
+lock table auth.users, public.tasks, public.reminder_push_subscriptions,
+  public.reminder_outbox in access exclusive mode;
+
 do $preflight$
 declare
   v_bad_states text;
@@ -16,6 +24,7 @@ declare
   v_expected_fk_count integer;
   v_bad_columns integer;
   v_parent_fk_count integer;
+  v_unresolved_orphan_count bigint;
 begin
   if to_regclass('public.reminder_outbox') is null
      or to_regclass('public.tasks') is null
@@ -128,16 +137,31 @@ begin
              from pg_class where oid='public.reminder_push_subscriptions'::regclass) then
     raise exception 'refusing retention migration: task/reminder tables must retain enabled and forced RLS';
   end if;
+
+  -- Orphan ordinary rows may be discarded under the approved parent-delete
+  -- policy. Unresolved provider outcomes need a deliberate resolution first.
+  select count(*) into v_unresolved_orphan_count
+  from public.reminder_outbox q
+  where q.state in ('sending','uncertain')
+    and (not exists (select 1 from public.tasks t where t.id=q.task_id)
+      or not exists (select 1 from public.reminder_push_subscriptions s where s.id=q.destination_id));
+  if v_unresolved_orphan_count<>0 then
+    raise exception 'refusing retention migration: unresolved sending/uncertain orphan rows require explicit provider-outcome and privacy resolution';
+  end if;
 end
 $preflight$;
 
--- Existing rows can be orphans because migration 002 intentionally removed
--- cascading FKs. The approved policy treats prior actual parent deletion the
--- same as future deletion: discard that key before restoring the constraints.
+-- The normal migration path retains both parent cascades from migration 002.
+-- If controlled/manual schema drift removed them, ordinary orphan records are
+-- erased per the approved parent-deletion privacy policy, but unresolved send
+-- outcomes remain protected by the fail-closed check above.
 delete from public.reminder_outbox q
 where not exists (select 1 from public.tasks t where t.id=q.task_id)
    or not exists (select 1 from public.reminder_push_subscriptions s where s.id=q.destination_id);
 
+-- Normally these constraints remain untouched from migration 002. The
+-- conditional additions repair only the supported absent-FK schema-drift case,
+-- after the orphan policy above has succeeded.
 do $constraints$
 begin
   if not exists (select 1 from pg_constraint where conrelid='public.reminder_outbox'::regclass
