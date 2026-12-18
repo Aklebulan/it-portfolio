@@ -10,6 +10,8 @@ declare
   v_config text[];
   v_source text;
   v_language oid;
+  v_owner_name text;
+  v_untrusted_member text;
   v_expected_columns integer;
   v_seen_columns integer;
 begin
@@ -33,6 +35,24 @@ begin
     and p.pronargdefaults = 0;
   if not found then
     raise exception 'refusing reminder-delivery upgrade: function signature differs from the expected version';
+  end if;
+
+  -- SECURITY DEFINER ownership is a privilege boundary: owners bypass RLS
+  -- (including FORCE RLS when they are superusers). Allow only the explicitly
+  -- approved migration owner, postgres; reject aliases, service roles, and
+  -- roles that can inherit or SET ROLE to that owner. Hosted ownership must be
+  -- verified before rollout; this is a fail-closed compatibility assumption.
+  select rolname into v_owner_name from pg_roles where oid=v_owner;
+  if v_owner_name is distinct from 'postgres' then
+    raise exception 'refusing reminder-delivery upgrade: function owner must be the allowlisted postgres role';
+  end if;
+  select r.rolname into v_untrusted_member
+  from pg_roles r
+  where r.oid<>v_owner and not r.rolsuper
+    and (pg_has_role(r.oid,v_owner,'MEMBER') or pg_has_role(r.oid,v_owner,'USAGE'))
+  limit 1;
+  if v_untrusted_member is not null then
+    raise exception 'refusing reminder-delivery upgrade: non-superuser role % can assume or inherit the function owner',v_untrusted_member;
   end if;
 
   select oid into strict v_language from pg_language where lanname = 'plpgsql';
