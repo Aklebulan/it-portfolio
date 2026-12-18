@@ -9,9 +9,13 @@ SERVICE_WORKER = (ROOT / 'static/service-worker.js').read_text()
 
 
 class ExistingPushFixRegressionTests(unittest.TestCase):
-    def test_push_notifications_do_not_share_a_replacement_tag(self):
-        options = SERVICE_WORKER.split('showNotification(title, {', 1)[1].split('}));', 1)[0]
+    def test_push_notifications_are_generic_and_do_not_share_a_replacement_tag(self):
+        options = SERVICE_WORKER.split("showNotification('Steady Tasks reminder', {", 1)[1].split('}));', 1)[0]
         self.assertNotIn('tag:', options)
+        self.assertNotIn('event.data', SERVICE_WORKER)
+        self.assertNotIn('data.title', SERVICE_WORKER)
+        self.assertNotIn('data.body', SERVICE_WORKER)
+        self.assertIn('A task deadline has arrived.', options)
 
     def test_expired_leases_are_reclaimed_but_stale_tokens_cannot_deliver(self):
         claim = MIGRATION.split('create or replace function public.claim_reminder_jobs', 1)[1].split('$$;', 1)[0]
@@ -32,6 +36,13 @@ class ExistingPushFixRegressionTests(unittest.TestCase):
         check = PUSH_SETTINGS.index('if (revoked !== true)')
         unsubscribe = PUSH_SETTINGS.index('subscription.unsubscribe()', check)
         self.assertLess(check, unsubscribe)
+
+    def test_failed_enable_keeps_local_subscription_unless_revoke_is_confirmed(self):
+        enable = PUSH_SETTINGS.split('async function enable()', 1)[1].split('async function disable()', 1)[0]
+        check = enable.index('if (revoked)')
+        unsubscribe = enable.index('subscription.unsubscribe()', check)
+        self.assertLess(check, unsubscribe)
+        self.assertIn('browser subscription was kept because server revocation could not be confirmed', enable)
 
 
 if __name__ == '__main__':

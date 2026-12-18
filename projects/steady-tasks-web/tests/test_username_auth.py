@@ -6,6 +6,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import app
@@ -25,6 +26,7 @@ class UsernameAuthHttpTests(unittest.TestCase):
         os.environ["SUPABASE_URL"] = "https://username-test.supabase.co"
         os.environ["SUPABASE_PUBLISHABLE_KEY"] = "mock-publishable-key"
         os.environ["SUPABASE_SERVICE_ROLE_KEY"] = service_jwt()
+        os.environ["LOGIN_CLIENT_IP_MODE"] = "socket"
         cls.server = app.Server(("127.0.0.1", 0), app.Handler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -35,7 +37,7 @@ class UsernameAuthHttpTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=2)
-        for key in ("SUPABASE_URL", "SUPABASE_PUBLISHABLE_KEY", "SUPABASE_SERVICE_ROLE_KEY"):
+        for key in ("SUPABASE_URL", "SUPABASE_PUBLISHABLE_KEY", "SUPABASE_SERVICE_ROLE_KEY", "LOGIN_CLIENT_IP_MODE"):
             os.environ.pop(key, None)
 
     def setUp(self):
@@ -69,6 +71,9 @@ class UsernameAuthHttpTests(unittest.TestCase):
         self.rate_limit_patch = patch("app.distributed_login_rate_limited", return_value=False)
         self.rate_limit_mock = self.rate_limit_patch.start()
         self.addCleanup(self.rate_limit_patch.stop)
+        self.challenge_patch = patch("app.verify_username_challenge", return_value=True)
+        self.challenge_mock = self.challenge_patch.start()
+        self.addCleanup(self.challenge_patch.stop)
         # These endpoint tests isolate the verified-only auth contract. The
         # readiness prerequisite matrix is covered separately in
         # test_username_readiness.py.
@@ -120,6 +125,16 @@ class UsernameAuthHttpTests(unittest.TestCase):
                 self.assertNotIn("username", data)
                 self.assertIn("Refresh", data["error"])
 
+    def test_invalid_challenge_stops_before_account_lookup(self):
+        self.challenge_mock.side_effect = app.ApiError(401, "Complete the security check and try again.")
+        status, data = self.request("/api/auth/username-login", "POST", {"username": "Trent_One", "password": "pw"}, token=None)
+        self.assertEqual(status, 401)
+        self.assertNotIn("email", data)
+        self.rate_limit_mock.assert_called_once_with("Trent_One", "127.0.0.1")
+        self.challenge_mock.assert_called_once()
+        self.feature_mock.assert_not_called()
+        self.assertEqual(self.calls, [])
+
     def test_username_login_proxies_verified_admin_resolution_and_redacts_email_field(self):
         status, data = self.request("/api/auth/username-login", "POST", {"username": "tReNt_One", "password": "correct horse"}, token=None)
         self.assertEqual(status, 200)
@@ -156,7 +171,7 @@ class UsernameAuthHttpTests(unittest.TestCase):
         known_calls = list(self.calls)
         self.assertEqual(len(known_calls), 3)
         self.assertEqual(known_calls[-1][3], {"email": PRIVATE_EMAIL, "password": "wrong"})
-        self.rate_limit_mock.assert_called_once_with("tReNt_One")
+        self.rate_limit_mock.assert_called_once_with("tReNt_One", "127.0.0.1")
 
         self.calls.clear()
         started = time.monotonic()
@@ -219,62 +234,105 @@ class UsernameAuthHttpTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(self.calls, [])
 
-    def test_distributed_limiter_atomically_enforces_name_and_global_buckets(self):
+    def test_trusted_ip_fails_closed_without_explicit_mode_and_ignores_forwarded_headers(self):
+        handler = SimpleNamespace(client_address=("198.51.100.4", 1234), headers={"X-Forwarded-For": "192.0.2.99"})
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(app.ApiError) as error:
+                app.trusted_login_client_ip(handler)
+        self.assertEqual(error.exception.status, 503)
+        with patch.dict(os.environ, {"LOGIN_CLIENT_IP_MODE": "socket"}, clear=True):
+            self.assertEqual(app.trusted_login_client_ip(handler), "198.51.100.4")
+
+    def test_render_ingress_header_requires_one_literal_client_ip(self):
+        from http.client import parse_headers
+        from io import BytesIO
+        def headers(raw): return parse_headers(BytesIO(raw))
+        with patch.dict(os.environ, {"LOGIN_CLIENT_IP_MODE": "render_cf_connecting_ip"}, clear=True):
+            valid = SimpleNamespace(client_address=("10.0.0.2", 1234), headers=headers(b"CF-Connecting-IP: 203.0.113.8\r\n\r\n"))
+            self.assertEqual(app.trusted_login_client_ip(valid), "203.0.113.8")
+            for raw in (b"\r\n", b"CF-Connecting-IP: 203.0.113.8, 192.0.2.4\r\n\r\n",
+                        b"CF-Connecting-IP: 192.0.2.4\r\nCF-Connecting-IP: 203.0.113.8\r\n\r\n",
+                        b"CF-Connecting-IP: not-an-ip\r\n\r\n"):
+                handler = SimpleNamespace(client_address=("10.0.0.2", 1234), headers=headers(raw))
+                with self.subTest(raw=raw), self.assertRaises(app.ApiError):
+                    app.trusted_login_client_ip(handler)
+
+    def test_proxy_ip_header_requires_trusted_peer_and_one_literal_address(self):
+        from http.client import parse_headers
+        from io import BytesIO
+        def headers(raw):
+            return parse_headers(BytesIO(raw))
+        trusted = SimpleNamespace(client_address=("10.2.3.4", 1234), headers=headers(
+            b"X-Real-IP: 203.0.113.8\r\nX-Forwarded-For: 192.0.2.99\r\n\r\n"))
+        env = {"LOGIN_CLIENT_IP_MODE": "proxy_header", "LOGIN_TRUSTED_CLIENT_IP_HEADER": "X-Real-IP",
+               "LOGIN_TRUSTED_PROXY_CIDRS": "10.0.0.0/8"}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(app.trusted_login_client_ip(trusted), "203.0.113.8")
+            untrusted = SimpleNamespace(client_address=("198.51.100.4", 1234), headers=trusted.headers)
+            with self.assertRaises(app.ApiError):
+                app.trusted_login_client_ip(untrusted)
+            for raw in (b"X-Real-IP: 203.0.113.8, 192.0.2.4\r\n\r\n",
+                        b"X-Real-IP: 192.0.2.4\r\nX-Real-IP: 203.0.113.8\r\n\r\n",
+                        b"\r\n"):
+                ambiguous = SimpleNamespace(client_address=trusted.client_address, headers=headers(raw))
+                with self.subTest(raw=raw), self.assertRaises(app.ApiError):
+                    app.trusted_login_client_ip(ambiguous)
+
+    def test_distributed_limiter_uses_atomic_pair_and_source_buckets_without_global_key(self):
         env = {"UPSTASH_REDIS_REST_URL": "https://redis.example.test", "UPSTASH_REDIS_REST_TOKEN": "redis-test-token"}
         with patch.dict(os.environ, env):
             with patch("app.upstream", return_value=(200, {"result": [1, 1]})) as redis_call:
-                self.assertFalse(self.distributed_limiter("Trent_One"))
+                self.assertFalse(self.distributed_limiter("Trent_One", "203.0.113.8"))
             payload = redis_call.call_args.args[3]
             self.assertEqual(payload[0], "EVAL")
             self.assertIn("INCR", payload[1])
             self.assertIn("TTL", payload[1])
             self.assertIn("EXPIRE", payload[1])
-            # Once a username bucket is exhausted, repeated requests for that
-            # one name must not consume the app-wide spray budget too.
-            self.assertIn("name_count<=tonumber(ARGV[2])", payload[1])
-            self.assertIn("redis.call('GET',KEYS[2])", payload[1])
+            self.assertNotIn("GET", payload[1])
             self.assertEqual(payload[2], "2")
-            self.assertEqual(len(payload), 7)
-            self.assertEqual(payload[6], str(app.LOGIN_USERNAME_MAX_ATTEMPTS))
-            self.assertNotIn("Trent_One", json.dumps(payload))
-            self.assertEqual(payload[4], "steady:username-login:global")
+            self.assertEqual(len(payload), 6)
             self.assertEqual(payload[5], str(app.LOGIN_WINDOW_SECONDS))
+            self.assertTrue(payload[3].startswith("steady:username-login:pair:"))
+            self.assertTrue(payload[4].startswith("steady:username-login:source:"))
+            self.assertNotIn("Trent_One", json.dumps(payload))
+            self.assertNotIn("203.0.113.8", json.dumps(payload))
             with patch("app.upstream", return_value=(200, {"result": [app.LOGIN_USERNAME_MAX_ATTEMPTS + 1, 2]})):
-                self.assertTrue(self.distributed_limiter("Trent_One"))
-            with patch("app.upstream", return_value=(200, {"result": [2, app.LOGIN_GLOBAL_MAX_ATTEMPTS + 1]})):
-                self.assertTrue(self.distributed_limiter("Other_Name"))
+                self.assertTrue(self.distributed_limiter("Trent_One", "203.0.113.8"))
+            with patch("app.upstream", return_value=(200, {"result": [2, app.LOGIN_SOURCE_MAX_ATTEMPTS + 1]})):
+                self.assertTrue(self.distributed_limiter("Other_Name", "203.0.113.8"))
             with patch("app.upstream", return_value=(503, {})):
                 with self.assertRaises(app.ApiError) as error:
-                    self.distributed_limiter("Trent_One")
+                    self.distributed_limiter("Trent_One", "203.0.113.8")
         self.assertEqual(error.exception.status, 503)
 
-    def test_global_bucket_is_shared_across_high_cardinality_usernames(self):
+    def test_limit_keys_isolate_users_by_ip_and_share_source_budget_for_shared_ip(self):
         env = {"UPSTASH_REDIS_REST_URL": "https://redis.example.test", "UPSTASH_REDIS_REST_TOKEN": "redis-test-token"}
         payloads = []
 
         def simulate_redis(_method, _url, _headers, payload):
             payloads.append(payload)
-            # Each individual name is under its limit, but shared app traffic is over it.
-            return 200, {"result": [1, app.LOGIN_GLOBAL_MAX_ATTEMPTS + 1]}
+            return 200, {"result": [1, 1]}
 
         with patch.dict(os.environ, env), patch("app.upstream", side_effect=simulate_redis):
-            self.assertTrue(self.distributed_limiter("Guess_One"))
-            self.assertTrue(self.distributed_limiter("Guess_Two"))
-        self.assertEqual(len(payloads), 2)
+            self.distributed_limiter("Trent_One", "203.0.113.8")
+            self.distributed_limiter("Trent_One", "203.0.113.9")
+            self.distributed_limiter("Other_Name", "203.0.113.8")
+        # Changing source isolates the same username. Names sharing one source
+        # share its aggregate budget but not their username/source sub-bucket.
         self.assertNotEqual(payloads[0][3], payloads[1][3])
-        self.assertEqual(payloads[0][4], payloads[1][4])
-        self.assertEqual(payloads[0][4], "steady:username-login:global")
-        self.assertNotIn("Guess_One", json.dumps(payloads))
-        self.assertNotIn("Guess_Two", json.dumps(payloads))
+        self.assertNotEqual(payloads[0][4], payloads[1][4])
+        self.assertEqual(payloads[0][4], payloads[2][4])
+        self.assertNotEqual(payloads[0][3], payloads[2][3])
+        self.assertTrue(all("steady:username-login:global" not in json.dumps(p) for p in payloads))
 
-    def test_global_limiter_blocks_before_username_lookups(self):
+    def test_source_limiter_blocks_before_username_lookups(self):
         self.rate_limit_mock.return_value = True
         status, data = self.request(
             "/api/auth/username-login", "POST", {"username": "guess_001", "password": "pw"},
             token=None, extra_headers={"X-Forwarded-For": "198.51.100.42"})
         self.assertEqual(status, 429)
         self.assertEqual(data["error"], "Too many sign-in attempts. Wait before trying again.")
-        self.rate_limit_mock.assert_called_once_with("guess_001")
+        self.rate_limit_mock.assert_called_once_with("guess_001", "127.0.0.1")
         self.feature_mock.assert_not_called()
         self.assertEqual(self.calls, [])
 
@@ -285,7 +343,7 @@ class UsernameAuthHttpTests(unittest.TestCase):
                              (200, {"result": [1, True]}), (503, {})):
                 with self.subTest(response=response), patch("app.upstream", return_value=response):
                     with self.assertRaises(app.ApiError) as error:
-                        self.distributed_limiter("Trent_One")
+                        self.distributed_limiter("Trent_One", "203.0.113.8")
                     self.assertEqual(error.exception.status, 503)
 
 

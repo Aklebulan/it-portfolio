@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const path = require('node:path');
 
 const source = fs.readFileSync(path.join(__dirname, '../static/app-auth.js'), 'utf8');
-const ids = ['auth-form','auth-email','auth-password','auth-message','app-content','auth-gate','auth-mode','auth-resend','auth-submit','sign-out','account-label','welcome-message','identity-label','username-setup','username-form','new-username','username-submit','settings-open','auth-heading'];
+const ids = ['auth-form','auth-email','auth-password','auth-message','username-challenge','app-content','auth-gate','auth-mode','auth-resend','auth-submit','sign-out','account-label','welcome-message','identity-label','username-setup','username-form','new-username','username-submit','settings-open','auth-heading'];
 class FakeElement {
   constructor(id) { this.id=id; this.hidden=false; this.disabled=false; this.value=''; this.textContent=''; this.type=''; this.autocomplete=''; this.minLength=0; this.maxLength=0; this.listeners={}; this.classes=new Set(); this.classList={toggle:(name,on)=>on?this.classes.add(name):this.classes.delete(name)}; this.valid=true; this.focused=false; }
   addEventListener(type, fn) { this.listeners[type]=fn; }
@@ -20,7 +20,7 @@ function deferred() { let resolve; const promise=new Promise(r=>resolve=r); retu
 async function tick() { await new Promise(r=>setImmediate(r)); }
 function makeApp(options={}) {
   const elements=Object.fromEntries(ids.map(id=>[id,new FakeElement(id)]));
-  const calls=[]; const storage=new Map(Object.entries(options.storage || {}));
+  const calls=[]; const storage=new Map(Object.entries(options.storage || {})); const windowListeners={};
   const routes=options.fetch || (async (url, init={})=>{
     const path=new URL(url,'http://local').pathname;
     if(path==='/api/config') return response({supabaseUrl:'https://mock.supabase.co',publishableKey:'mock-key'});
@@ -33,7 +33,7 @@ function makeApp(options={}) {
   });
   const context={
     document:{querySelector(sel){return elements[sel.slice(1)]||null;}},
-    window:{dispatchEvent(){}}, CustomEvent:class{constructor(type){this.type=type;}},
+    window:{turnstile:{render(_el,opts){opts.callback('mock-turnstile-token');return 'widget';},reset(){}},dispatchEvent(){},addEventListener(type,fn){windowListeners[type]=fn;}}, CustomEvent:class{constructor(type){this.type=type;}},
     localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
     fetch:async (url,init)=>{
       const path=new URL(url,'http://local').pathname;
@@ -45,7 +45,7 @@ function makeApp(options={}) {
     setInterval:()=>1,clearInterval:()=>{}, console
   };
   vm.runInNewContext(source,context,{filename:'app-auth.js',timeout:1000});
-  return {elements,calls,storage,context};
+  return {elements,calls,storage,context,fireStorage:event=>windowListeners.storage?.(event)};
 }
 async function signedIn(app,email='a@example.test') {
   const e=app.elements; await tick(); assert.equal(e['auth-submit'].disabled,false);
@@ -180,6 +180,23 @@ async function testStaleUsernameResponseCannotReplaceNextAccount() {
   assert.equal(e['welcome-message'].textContent,'Welcome, SecondUser','late first-account response must be ignored');
   assertEmailAbsentFromText(app,'first@example.test','second@example.test');
 }
+async function testCrossTabSessionReplacementInvalidatesMemoryAndPreservesNewSession() {
+  const app=makeApp(); await signedIn(app);
+  const key='steady-tasks-hosted-auth-v1';
+  const previous=app.storage.get(key);
+  const replacement=JSON.stringify({access_token:'other-tab-token',refresh_token:'other-tab-refresh',expires_at:Math.floor(Date.now()/1000)+3600,user:{id:'other-tab-user'}});
+  app.storage.set(key,replacement);
+  app.fireStorage({key,oldValue:previous,newValue:replacement});
+  assert.equal(app.elements['app-content'].hidden,true,'a replaced shared session must close this tab');
+  assert.match(app.elements['auth-message'].textContent,/changed in another tab/);
+  assert.equal(app.storage.get(key),replacement,'local cleanup must not erase the other tab\'s replacement session');
+  await assert.rejects(app.context.window.steadyAuth.getAccessToken(),/Please sign in/,'old in-memory bearer token must no longer be available');
+
+  const cleared=makeApp(); await signedIn(cleared);
+  cleared.storage.delete(key);
+  cleared.fireStorage({key:null,oldValue:null,newValue:null});
+  assert.equal(cleared.elements['app-content'].hidden,true,'localStorage.clear() in another tab must also invalidate this tab');
+}
 async function testSetupErrorsAndFeatureDisappearing() {
   let status=500;
   const app=makeApp({fetch:async(url,init={})=>{
@@ -207,7 +224,7 @@ async function testUsernameLoginUsesProxyAndKeepsEmailOutOfUi() {
   const app=makeApp({fetch:async(url,init={})=>{
     const p=new URL(url,'http://local').pathname; const body=init.body?JSON.parse(init.body):null;
     calls.push({p,init,body});
-    if(p==='/api/config')return response({supabaseUrl:'https://mock.supabase.co',publishableKey:'mock'});
+    if(p==='/api/config')return response({supabaseUrl:'https://mock.supabase.co',publishableKey:'mock',usernameChallengeSiteKey:'mock-site-key'});
     if(p==='/api/auth/username-login')return response({access_token:'user-token',refresh_token:'r',expires_in:3600,user:{id:'user-id'}});
     if(p==='/api/auth/username-readiness')return response({ready:false});
     return response({},404);
@@ -216,7 +233,7 @@ async function testUsernameLoginUsesProxyAndKeepsEmailOutOfUi() {
   e['auth-email'].value='Trent_One'; e['auth-password'].value='correct horse';
   await e['auth-form'].listeners.submit({preventDefault(){}});
   const login=calls.find(c=>c.p==='/api/auth/username-login');
-  assert.deepEqual(login.body,{username:'Trent_One',password:'correct horse'});
+  assert.deepEqual(login.body,{username:'Trent_One',password:'correct horse',challenge_token:'mock-turnstile-token'});
   assert.equal(e['welcome-message'].textContent,'Welcome back');
   assert.equal(e['account-label'].textContent,'Signed in');
   assert.equal(e['welcome-message'].textContent.includes('@'),false);
@@ -252,7 +269,7 @@ async function testEmailLoginAndResendFlow() {
   assert.match(e['auth-message'].textContent,/another email should arrive shortly/);
 }
 (async()=>{
-  const tests=[testFirstSetupAndSafePersonalizedGreeting,testSavedUsernameGreetingAndGenericUnavailableFallback,testRestoredEmailSessionDisplaysUsernameOnly,testRestoredSessionWithoutUsernameShowsSetupNotEmail,testEmailShapedApiUsernameIsNeverDisplayed,testStaleUsernameResponseCannotReplaceNextAccount,testSetupErrorsAndFeatureDisappearing,testUsernameLoginUsesProxyAndKeepsEmailOutOfUi,testEmailLoginAndResendFlow];
+  const tests=[testFirstSetupAndSafePersonalizedGreeting,testSavedUsernameGreetingAndGenericUnavailableFallback,testRestoredEmailSessionDisplaysUsernameOnly,testRestoredSessionWithoutUsernameShowsSetupNotEmail,testEmailShapedApiUsernameIsNeverDisplayed,testStaleUsernameResponseCannotReplaceNextAccount,testCrossTabSessionReplacementInvalidatesMemoryAndPreservesNewSession,testSetupErrorsAndFeatureDisappearing,testUsernameLoginUsesProxyAndKeepsEmailOutOfUi,testEmailLoginAndResendFlow];
   for(const test of tests){ await test(); console.log('PASS',test.name); }
   console.log(`PASS ${tests.length} deterministic frontend VM tests`);
 })().catch(error=>{console.error(error.stack||error);process.exitCode=1;});

@@ -18,7 +18,7 @@ async def main():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    env = dict(os.environ, PORT=str(port), SUPABASE_URL="https://mock.supabase.co", SUPABASE_PUBLISHABLE_KEY="mock-public-key")
+    env = dict(os.environ, PORT=str(port), SUPABASE_URL="https://mock.supabase.co", SUPABASE_PUBLISHABLE_KEY="mock-public-key", TURNSTILE_SITE_KEY="mock-site-key", TURNSTILE_SECRET_KEY="mock-secret", USERNAME_CHALLENGE_HOSTNAME="127.0.0.1")
     server = subprocess.Popen([sys.executable, str(ROOT / "app.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     base = f"http://127.0.0.1:{port}"
     for _ in range(80):
@@ -123,6 +123,7 @@ async def main():
             assert EMAIL not in await page.locator("body").inner_text(), "username setup completion must not reveal the email"
 
             username_context = await browser.new_context()
+            await username_context.add_init_script("window.turnstile={render:(el,opts)=>{queueMicrotask(()=>opts.callback('mock-turnstile-token'));return 1;},reset:()=>{}};")
             await username_context.route("**/*", route_all)
             username_page = await username_context.new_page()
             await username_page.goto(base, wait_until="domcontentloaded")
@@ -132,7 +133,7 @@ async def main():
             await username_page.locator("#app-content").wait_for(state="visible")
             await username_page.wait_for_timeout(150)
             assert len(username_login_bodies) == 1
-            assert username_login_bodies[0] == {"username": "trent_one", "password": "mock-password-123"}
+            assert username_login_bodies[0] == {"username": "trent_one", "password": "mock-password-123", "challenge_token": "mock-turnstile-token"}
             assert await username_page.locator("#account-label").inner_text() == "Signed in", "username login must use a neutral account label"
             assert await username_page.locator("#welcome-message").inner_text() == "Welcome, Trent_One"
             assert EMAIL not in await username_page.locator("body").inner_text(), "username login UI must not reveal private email"

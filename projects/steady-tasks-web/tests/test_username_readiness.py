@@ -19,6 +19,10 @@ READY_ENV = {
     "SUPABASE_SECRET_KEY": "",
     "UPSTASH_REDIS_REST_URL": "https://redis.example.test",
     "UPSTASH_REDIS_REST_TOKEN": "redis-token",
+    "LOGIN_CLIENT_IP_MODE": "socket",
+    "TURNSTILE_SITE_KEY": "public-site-key",
+    "TURNSTILE_SECRET_KEY": "private-test-secret",
+    "USERNAME_CHALLENGE_HOSTNAME": "steady-task-staging.onrender.com",
 }
 
 OPENAPI_READY = {"openapi": "3.0.0", "paths": {
@@ -56,6 +60,23 @@ class UsernameReadinessTests(unittest.TestCase):
         upstream.assert_not_called()
 
         with patch.dict(os.environ, {"UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": ""}):
+            with patch("app.upstream") as upstream:
+                with self.assertRaises(app.ApiError) as error:
+                    app.username_feature_config()
+        self.assertEqual(error.exception.status, 503)
+        upstream.assert_not_called()
+
+    def test_missing_challenge_configuration_disables_username_setup_before_network_calls(self):
+        for key in ("TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY", "USERNAME_CHALLENGE_HOSTNAME"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: ""}):
+                with patch("app.upstream") as upstream:
+                    with self.assertRaises(app.ApiError) as error:
+                        app.username_feature_config()
+                    self.assertEqual(error.exception.status, 503)
+                    upstream.assert_not_called()
+
+    def test_missing_ip_trust_configuration_disables_username_setup_before_network_calls(self):
+        with patch.dict(os.environ, {"LOGIN_CLIENT_IP_MODE": ""}):
             with patch("app.upstream") as upstream:
                 with self.assertRaises(app.ApiError) as error:
                     app.username_feature_config()

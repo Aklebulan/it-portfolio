@@ -84,10 +84,24 @@ class HostedHttpTests(unittest.TestCase):
             return status, payload
 
     def test_config_is_public_client_config_and_html_has_security_headers(self):
-        status, data = self.request("/api/config", token=None)
+        public_vapid = "B" * 87
+        with patch.dict(os.environ, {
+            "VAPID_PUBLIC_KEY": public_vapid,
+            "VAPID_PRIVATE_KEY": "private-key-must-not-leak",
+            "SUPABASE_SERVICE_ROLE_KEY": "service-role-must-not-leak",
+        }):
+            status, data = self.request("/api/config", token=None)
         self.assertEqual(status, 200)
         self.assertEqual(data["publishableKey"], "test-publishable-key")
+        self.assertEqual(data["vapidPublicKey"], public_vapid)
+        self.assertEqual(set(data), {"supabaseUrl", "publishableKey", "vapidPublicKey", "usernameChallengeSiteKey"})
+        self.assertNotIn("private-key-must-not-leak", json.dumps(data))
+        self.assertNotIn("service-role-must-not-leak", json.dumps(data))
         self.assertNotIn("service_role", json.dumps(data))
+        with patch.dict(os.environ, {"VAPID_PUBLIC_KEY": "malformed"}):
+            status, data = self.request("/api/config", token=None)
+            self.assertEqual(status, 200)
+            self.assertEqual(data["vapidPublicKey"], "")
         with urllib.request.urlopen(self.root + "/") as response:
             self.assertIn("https://example-project.supabase.co", response.headers["Content-Security-Policy"])
             self.assertEqual(response.headers["X-Frame-Options"], "DENY")
