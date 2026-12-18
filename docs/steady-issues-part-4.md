@@ -46,3 +46,9 @@ Related: [Staging configuration and validation log](steady-tasks-staging-validat
 
 ---
 [Issue tracker index](steady-tasks-issue-tracker.md)
+
+### 18 Dec 2026, 10:45 Africa/Kampala: phone-push offline verification
+
+- **Origin/evidence:** Rechecked the published candidate at base commit `569836d2c16463494f50cb5b7a2a9c561950a70d`. The full Python unit suite passed **98/98**. Four disposable local PostgreSQL rehearsals passed: ordered eight-migration replay, function-owner/security-role checks, send-fence/retention/age scenarios, and forward-migration/reapplication/owner-isolation checks. The forward-migration harness initially could not fetch pinned commit `912c2d1b37fecc63eb39052fdf3600b02cd7624d` (not available in the repository). GitHub's current staging source branch returned the same baseline file blob `885b55c71f9a1e5a535771e4373970a093c352d2` as the candidate. The harness was repaired to pin that content and to create/use the allowlisted `postgres` role in its isolated database; the complete forward test then passed. Shell syntax and `git diff --check` passed.
+- **Scope/status:** These are offline, mocked or disposable-database results only. They do not verify the hosted staging schema, secrets, worker schedule, provider response or real-device delivery. No push was sent and no hosted setting, database, deployment or production service was changed. **ST-13 remains OPEN; release remains BLOCKED.**
+- **Closure still needs:** Confirm staging project/database isolation and migration state before any write; verify private VAPID/provider configuration and a separately scoped, disabled-by-default staging worker; validate opt-in/out, account isolation, revocation and redacted logs; then obtain explicit approval for one controlled send to an approved test device. Do not infer delivery from these local tests.
