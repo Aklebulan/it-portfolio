@@ -23,14 +23,47 @@ declare
   v_relevant_fk_count integer;
   v_expected_fk_count integer;
   v_bad_columns integer;
+  v_parent_relevant_fk_count integer;
   v_parent_fk_count integer;
   v_unresolved_orphan_count bigint;
+  v_table_owner_count integer;
+  v_table_relation_count integer;
+  v_table_owner_name text;
+  v_table_owner_oid oid;
+  v_untrusted_member text;
 begin
   if to_regclass('public.reminder_outbox') is null
      or to_regclass('public.tasks') is null
      or to_regclass('public.reminder_push_subscriptions') is null
      or to_regclass('auth.users') is null then
     raise exception 'refusing retention migration: expected reminder/account tables are missing';
+  end if;
+
+  -- Keep the exact migration-owner allowlist for these private public tables.
+  -- A differently named BYPASSRLS owner is untrusted and must fail closed.
+  select count(distinct c.relowner), count(*)
+    into v_table_owner_count, v_table_relation_count
+  from pg_class c
+  where c.oid in ('public.tasks'::regclass,
+                  'public.reminder_push_subscriptions'::regclass,
+                  'public.reminder_outbox'::regclass)
+    and c.relkind='r';
+  select r.rolname,c.relowner into v_table_owner_name,v_table_owner_oid
+  from pg_class c join pg_roles r on r.oid=c.relowner
+  where c.oid='public.tasks'::regclass;
+  if v_table_relation_count<>3 or v_table_owner_count<>1
+     or v_table_owner_name is distinct from 'postgres' then
+    raise exception 'refusing retention migration: reminder tables must share the allowlisted postgres owner';
+  end if;
+  -- Table owners bypass RLS. Reject non-superuser membership paths that grant
+  -- owner privileges (including SET ROLE paths), not only known role names.
+  select r.rolname into v_untrusted_member
+  from pg_roles r
+  where r.oid<>v_table_owner_oid and not r.rolsuper
+    and (pg_has_role(r.oid,v_table_owner_oid,'MEMBER') or pg_has_role(r.oid,v_table_owner_oid,'USAGE'))
+  limit 1;
+  if v_untrusted_member is not null then
+    raise exception 'refusing retention migration: non-superuser role % can assume or inherit the reminder-table owner',v_untrusted_member;
   end if;
 
   -- Verify the original outbox's required shape, nullability, identity/default
@@ -103,12 +136,17 @@ begin
     and c.conkey && v_key_attnums;
   select count(*) into v_expected_fk_count
   from pg_constraint c
-  join pg_attribute a on a.attrelid=c.conrelid and a.attnum=c.conkey[1]
+  join pg_attribute child on child.attrelid=c.conrelid and child.attnum=c.conkey[1]
+  join pg_attribute parent on parent.attrelid=c.confrelid and parent.attname='id'
   where c.conrelid='public.reminder_outbox'::regclass and c.contype='f'
-    and c.convalidated and array_length(c.conkey,1)=1 and c.confdeltype='c'
-    and ((c.conname='reminder_outbox_task_id_fkey' and a.attname='task_id'
+    and c.convalidated and not c.condeferrable
+    and array_length(c.conkey,1)=1 and array_length(c.confkey,1)=1
+    and c.conkey=ARRAY[child.attnum]::smallint[]
+    and c.confkey=ARRAY[parent.attnum]::smallint[]
+    and c.confmatchtype='s' and c.confupdtype='a' and c.confdeltype='c'
+    and ((c.conname='reminder_outbox_task_id_fkey' and child.attname='task_id'
           and c.confrelid='public.tasks'::regclass)
-      or (c.conname='reminder_outbox_destination_id_fkey' and a.attname='destination_id'
+      or (c.conname='reminder_outbox_destination_id_fkey' and child.attname='destination_id'
           and c.confrelid='public.reminder_push_subscriptions'::regclass));
   if v_relevant_fk_count not in (0,2) or v_relevant_fk_count<>v_expected_fk_count then
     raise exception 'refusing retention migration: outbox task/subscription foreign keys are neither absent nor the expected CASCADE pair';
@@ -116,16 +154,30 @@ begin
 
   -- Account deletion currently cascades into both parent tables. Keep that
   -- property intact so the restored outbox cascades erase the corresponding key.
+  select count(*) into v_parent_relevant_fk_count
+  from pg_constraint c
+  where c.contype='f'
+    and ((c.conrelid='public.tasks'::regclass and c.conkey && ARRAY[(
+            select attnum from pg_attribute where attrelid='public.tasks'::regclass and attname='user_id'
+          )]::smallint[])
+      or (c.conrelid='public.reminder_push_subscriptions'::regclass and c.conkey && ARRAY[(
+            select attnum from pg_attribute where attrelid='public.reminder_push_subscriptions'::regclass and attname='user_id'
+          )]::smallint[]));
   select count(*) into v_parent_fk_count
   from pg_constraint c
-  join pg_attribute a on a.attrelid=c.conrelid and a.attnum=c.conkey[1]
-  where c.contype='f' and c.convalidated and c.confdeltype='c'
-    and array_length(c.conkey,1)=1 and c.confkey[1]=(
-      select attnum from pg_attribute where attrelid='auth.users'::regclass and attname='id'
-    ) and c.confrelid='auth.users'::regclass
-    and ((c.conrelid='public.tasks'::regclass and a.attname='user_id')
-      or (c.conrelid='public.reminder_push_subscriptions'::regclass and a.attname='user_id'));
-  if v_parent_fk_count<>2 then
+  join pg_attribute child on child.attrelid=c.conrelid and child.attnum=c.conkey[1]
+  join pg_attribute parent on parent.attrelid=c.confrelid and parent.attname='id'
+  where c.contype='f' and c.convalidated and not c.condeferrable
+    and array_length(c.conkey,1)=1 and array_length(c.confkey,1)=1
+    and c.conkey=ARRAY[child.attnum]::smallint[]
+    and c.confkey=ARRAY[parent.attnum]::smallint[]
+    and c.confmatchtype='s' and c.confupdtype='a' and c.confdeltype='c'
+    and c.conname in ('tasks_user_id_fkey','reminder_push_subscriptions_user_id_fkey')
+    and c.confrelid='auth.users'::regclass and child.attname='user_id'
+    and ((c.conrelid='public.tasks'::regclass and c.conname='tasks_user_id_fkey')
+      or (c.conrelid='public.reminder_push_subscriptions'::regclass
+          and c.conname='reminder_push_subscriptions_user_id_fkey'));
+  if v_parent_relevant_fk_count<>2 or v_parent_fk_count<>2 then
     raise exception 'refusing retention migration: task/subscription account CASCADE foreign keys differ from baseline';
   end if;
 
@@ -217,14 +269,31 @@ comment on function public.compact_terminal_reminder_delivery() is
 
 -- Postflight verifies referential deletion and that no key is left orphaned.
 do $postflight$
-declare v_fk_count integer; v_orphan_count bigint;
+declare v_fk_count integer; v_relevant_fk_count integer; v_orphan_count bigint;
 begin
-  select count(*) into v_fk_count from pg_constraint c
-  where c.conrelid='public.reminder_outbox'::regclass and c.contype='f' and c.convalidated
-    and c.confdeltype='c'
-    and ((c.conname='reminder_outbox_task_id_fkey' and c.confrelid='public.tasks'::regclass)
-      or (c.conname='reminder_outbox_destination_id_fkey' and c.confrelid='public.reminder_push_subscriptions'::regclass));
-  if v_fk_count<>2 then raise exception 'retention migration postflight: expected two cascading outbox foreign keys'; end if;
+  select count(*) into v_relevant_fk_count
+  from pg_constraint c
+  where c.conrelid='public.reminder_outbox'::regclass and c.contype='f'
+    and c.conkey && (select array_agg(a.attnum::smallint)
+                     from pg_attribute a where a.attrelid=c.conrelid
+                       and a.attname in ('task_id','destination_id'));
+  select count(*) into v_fk_count
+  from pg_constraint c
+  join pg_attribute child on child.attrelid=c.conrelid and child.attnum=c.conkey[1]
+  join pg_attribute parent on parent.attrelid=c.confrelid and parent.attname='id'
+  where c.conrelid='public.reminder_outbox'::regclass and c.contype='f'
+    and c.convalidated and not c.condeferrable
+    and array_length(c.conkey,1)=1 and array_length(c.confkey,1)=1
+    and c.conkey=ARRAY[child.attnum]::smallint[]
+    and c.confkey=ARRAY[parent.attnum]::smallint[]
+    and c.confmatchtype='s' and c.confupdtype='a' and c.confdeltype='c'
+    and ((c.conname='reminder_outbox_task_id_fkey' and child.attname='task_id'
+          and c.confrelid='public.tasks'::regclass)
+      or (c.conname='reminder_outbox_destination_id_fkey' and child.attname='destination_id'
+          and c.confrelid='public.reminder_push_subscriptions'::regclass));
+  if v_relevant_fk_count<>2 or v_fk_count<>2 then
+    raise exception 'retention migration postflight: expected exactly two validated task/subscription CASCADE foreign keys';
+  end if;
   select count(*) into v_orphan_count from public.reminder_outbox q
   where not exists(select 1 from public.tasks t where t.id=q.task_id)
      or not exists(select 1 from public.reminder_push_subscriptions s where s.id=q.destination_id);

@@ -10,6 +10,20 @@
 
 begin;
 
+-- Keep the exact parent/child definitions stable from preflight through commit.
+do $lock_precheck$
+begin
+  if to_regclass('public.tasks') is null
+     or to_regclass('public.reminder_push_subscriptions') is null
+     or to_regclass('public.reminder_outbox') is null then
+    raise exception 'refusing send-fence migration: expected reminder tables are missing';
+  end if;
+end
+$lock_precheck$;
+set local lock_timeout = '10s';
+lock table public.tasks, public.reminder_push_subscriptions, public.reminder_outbox
+  in access exclusive mode;
+
 do $preflight$
 declare
   v_state_type regtype;
@@ -17,6 +31,11 @@ declare
   v_constraint_count integer;
   v_expected_constraint_count integer;
   v_unexpected_constraint_count integer;
+  v_table_owner_count integer;
+  v_table_relation_count integer;
+  v_table_owner_name text;
+  v_table_owner_oid oid;
+  v_untrusted_member text;
 begin
   if to_regclass('public.reminder_outbox') is null
      or to_regclass('public.tasks') is null
@@ -25,6 +44,34 @@ begin
   end if;
   if to_regprocedure('public.cleanup_expired_reminder_deliveries(integer)') is not null then
     raise exception 'refusing send-fence migration: age-limit migration 004 is present; reapplying 002 would remove its send-age guards';
+  end if;
+
+  -- These public tables must use the explicit migration-owner allowlist below.
+  -- Reject custom roles even when their names seem harmless: a BYPASSRLS owner
+  -- can bypass forced row security just like other table owners.
+  select count(distinct c.relowner), count(*)
+    into v_table_owner_count, v_table_relation_count
+  from pg_class c
+  where c.oid in ('public.tasks'::regclass,
+                  'public.reminder_push_subscriptions'::regclass,
+                  'public.reminder_outbox'::regclass)
+    and c.relkind='r';
+  select r.rolname,c.relowner into v_table_owner_name,v_table_owner_oid
+  from pg_class c join pg_roles r on r.oid=c.relowner
+  where c.oid='public.tasks'::regclass;
+  if v_table_relation_count<>3 or v_table_owner_count<>1
+     or v_table_owner_name is distinct from 'postgres' then
+    raise exception 'refusing send-fence migration: reminder tables must share the allowlisted postgres owner';
+  end if;
+  -- Table owners bypass RLS. Reject non-superuser membership paths that grant
+  -- owner privileges (including SET ROLE paths), not only known role names.
+  select r.rolname into v_untrusted_member
+  from pg_roles r
+  where r.oid<>v_table_owner_oid and not r.rolsuper
+    and (pg_has_role(r.oid,v_table_owner_oid,'MEMBER') or pg_has_role(r.oid,v_table_owner_oid,'USAGE'))
+  limit 1;
+  if v_untrusted_member is not null then
+    raise exception 'refusing send-fence migration: non-superuser role % can assume or inherit the reminder-table owner',v_untrusted_member;
   end if;
 
   select a.atttypid into v_state_type
@@ -52,15 +99,17 @@ begin
   select count(*) into v_expected_constraint_count
   from pg_constraint c
   join pg_attribute child on child.attrelid=c.conrelid and child.attnum=c.conkey[1]
-  join pg_attribute parent on parent.attrelid=c.confrelid and parent.attnum=c.confkey[1]
+  join pg_attribute parent on parent.attrelid=c.confrelid and parent.attname='id'
   where c.conrelid='public.reminder_outbox'::regclass
     and c.contype='f' and c.convalidated and not c.condeferrable
     and array_length(c.conkey,1)=1 and array_length(c.confkey,1)=1
-    and c.confdeltype='c'
+    and c.conkey=ARRAY[child.attnum]::smallint[]
+    and c.confkey=ARRAY[parent.attnum]::smallint[]
+    and c.confmatchtype='s' and c.confupdtype='a' and c.confdeltype='c'
     and ((c.conname='reminder_outbox_task_id_fkey' and child.attname='task_id'
-          and c.confrelid='public.tasks'::regclass and parent.attname='id')
+          and c.confrelid='public.tasks'::regclass)
       or (c.conname='reminder_outbox_destination_id_fkey' and child.attname='destination_id'
-          and c.confrelid='public.reminder_push_subscriptions'::regclass and parent.attname='id'));
+          and c.confrelid='public.reminder_push_subscriptions'::regclass));
   if v_constraint_count<>2 or v_expected_constraint_count<>2 then
     raise exception 'refusing send-fence migration: outbox deletion constraints must be the validated task/subscription CASCADE pair';
   end if;
