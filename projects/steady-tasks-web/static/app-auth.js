@@ -2,6 +2,9 @@
 
 (() => {
   const SESSION_KEY = 'steady-tasks-hosted-auth-v1';
+  // Keep the signed-in display contract aligned with the username setup input.
+  // Never promote an email-shaped or malformed API value into identity UI.
+  const DISPLAY_USERNAME = /^[A-Za-z][A-Za-z0-9_]{2,19}$/;
   const form = document.querySelector('#auth-form');
   const email = document.querySelector('#auth-email');
   const password = document.querySelector('#auth-password');
@@ -13,6 +16,7 @@
   const submitButton = document.querySelector('#auth-submit');
   const signOutButton = document.querySelector('#sign-out');
   const accountLabel = document.querySelector('#account-label');
+  const welcomeMessage = document.querySelector('#welcome-message');
   const identityLabel = document.querySelector('#identity-label');
   const usernameSetup = document.querySelector('#username-setup');
   const usernameForm = document.querySelector('#username-form');
@@ -20,6 +24,8 @@
   const usernameSubmit = document.querySelector('#username-submit');
   const settingsButton = document.querySelector('#settings-open');
   let config = null;
+  let configReady = false;
+  let bootComplete = false;
   let currentMode = 'signin';
   let session = readSession();
   let refreshPromise = null;
@@ -27,6 +33,20 @@
   let sessionRevision = 0;
   let verificationPending = false;
   let resendTimer = null;
+
+  // Fail closed from the first script tick; boot enables these only after the
+  // public config has loaded and any saved session has been restored safely.
+  submitButton.disabled = true;
+  modeButton.disabled = true;
+  resendButton.disabled = true;
+  function authControlsReady() { return configReady && bootComplete; }
+  function finishBoot() {
+    if (!configReady) return;
+    bootComplete = true;
+    submitButton.disabled = false;
+    modeButton.disabled = false;
+    if (!resendTimer) resendButton.disabled = false;
+  }
 
   function readSession() {
     try {
@@ -55,6 +75,11 @@
     status.textContent = text;
     status.classList.toggle('error', isError);
   }
+  function displayUsername(value) {
+    if (typeof value !== 'string') return null;
+    const candidate = value.trim();
+    return DISPLAY_USERNAME.test(candidate) ? candidate : null;
+  }
   async function authRequest(path, payload, token = null) {
     const response = await fetch(config.supabaseUrl + '/auth/v1/' + path, {
       method: 'POST',
@@ -72,7 +97,7 @@
     }
     return data;
   }
-  function showSignedIn(user) {
+  function showSignedIn(_user, username = null) {
     sessionRevision += 1;
     gate.hidden = true;
     app.hidden = false;
@@ -81,13 +106,24 @@
     modeButton.hidden = false;
     if (settingsButton) settingsButton.hidden = false;
     signOutButton.hidden = false;
-    accountLabel.textContent = session?.auth_method === 'username' ? 'Signed in' : (user?.email || session?.user?.email || 'Signed in');
+    // Keep email out of all signed-in identity UI. Only the authenticated
+    // username endpoint supplies a display name; otherwise use a generic welcome.
+    const signedInUsername = displayUsername(username);
+    welcomeMessage.textContent = signedInUsername
+      ? 'Welcome, ' + signedInUsername
+      : 'Welcome back';
+    accountLabel.textContent = 'Signed in';
     setStatus('');
     window.dispatchEvent(new CustomEvent('steady-auth-ready'));
+  }
+  function isCurrentSession(token, revision) {
+    return session?.access_token === token && sessionRevision === revision;
   }
   async function finishSignIn(user) {
     if (!session) throw new Error('Your session could not be saved. Sign in again.');
     const token = await getAccessToken();
+    const revision = sessionRevision;
+    if (!isCurrentSession(token, revision)) return;
     session.user = user || session.user;
     try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch {}
 
@@ -100,6 +136,7 @@
       });
       if (probe.ok) readiness = await probe.json();
     } catch {}
+    if (!isCurrentSession(token, revision)) return;
     if (readiness.ready !== true) { showSignedIn(user); return; }
 
     // A separate authenticated status read is required before offering setup.
@@ -109,10 +146,17 @@
       const response = await fetch('/api/auth/username', {
         headers: { Authorization: 'Bearer ' + token }, cache: 'no-store'
       });
-      if (!response.ok) { showSignedIn(user); return; }
+      if (!response.ok) {
+        if (isCurrentSession(token, revision)) showSignedIn(user);
+        return;
+      }
       result = await response.json();
-    } catch { showSignedIn(user); return; }
-    if (result.username) { showSignedIn(user); return; }
+    } catch {
+      if (isCurrentSession(token, revision)) showSignedIn(user);
+      return;
+    }
+    if (!isCurrentSession(token, revision)) return;
+    if (displayUsername(result.username)) { showSignedIn(user, result.username); return; }
     sessionRevision += 1;
     gate.hidden = false;
     app.hidden = true;
@@ -137,6 +181,7 @@
     if (settingsButton) settingsButton.hidden = true;
     signOutButton.hidden = true;
     accountLabel.textContent = '';
+    welcomeMessage.textContent = 'Welcome back';
     window.dispatchEvent(new CustomEvent('steady-auth-signed-out'));
     form.hidden = false;
     usernameSetup.hidden = true;
@@ -220,6 +265,7 @@
       const response = await fetch('/api/config', { cache: 'no-store' });
       config = await response.json();
       if (!response.ok) throw new Error(config.error || 'Hosted authentication is not configured yet.');
+      configReady = true;
       const confirmed = consumeConfirmationFragment();
       if (session) {
         try {
@@ -230,6 +276,7 @@
           session.user = user;
           try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch {}
           await finishSignIn(user);
+          finishBoot();
           return;
         } catch {
           if (session) showSignedOut('Please sign in to continue.');
@@ -239,20 +286,23 @@
         try {
           const token = await getAccessToken();
           const res = await fetch(config.supabaseUrl + '/auth/v1/user', { headers: { apikey: config.publishableKey, Authorization: 'Bearer ' + token } });
-          if (res.ok) { const user = await res.json(); session.user = user; await finishSignIn(user); return; }
+          if (res.ok) { const user = await res.json(); session.user = user; await finishSignIn(user); finishBoot(); return; }
         } catch {}
       }
       if (!verificationPending) setMode('signin');
       if (!status.textContent) setStatus('Sign in or create an account to keep your tasks private and synced.');
+      finishBoot();
     } catch (error) {
       setStatus(error.message || 'Could not connect to authentication. Check the hosted setup.', true);
       submitButton.disabled = true;
       modeButton.disabled = true;
+      resendButton.disabled = true;
     }
   }
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
+    if (!authControlsReady()) return;
     submitButton.disabled = true;
     modeButton.disabled = true;
     setStatus(currentMode === 'signup' ? 'Creating account…' : 'Signing in…');
@@ -291,7 +341,10 @@
       }
       password.value = '';
     } catch (error) { setStatus(error.message || 'Authentication failed. Please try again.', true); }
-    finally { submitButton.disabled = false; modeButton.disabled = false; }
+    finally {
+      submitButton.disabled = !authControlsReady();
+      modeButton.disabled = !authControlsReady();
+    }
   });
   usernameForm.addEventListener('submit', async event => {
     event.preventDefault();
@@ -300,23 +353,32 @@
     setStatus('Saving username…');
     try {
       const token = await getAccessToken();
+      const revision = sessionRevision;
+      if (!isCurrentSession(token, revision)) return;
       const response = await fetch('/api/auth/username', {
         method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
         body: JSON.stringify({ username: usernameInput.value.trim() })
       });
       const result = await response.json().catch(() => ({}));
+      if (!isCurrentSession(token, revision)) return;
       if (!response.ok) {
         // The feature may have gone offline after readiness passed. Do not
         // strand an existing authenticated account at the setup screen.
         if (response.status === 503) { showSignedIn(session?.user); return; }
         throw new Error(result.error || 'Could not save that username. Try another.');
       }
-      showSignedIn(session?.user);
+      showSignedIn(session?.user, result.username);
     } catch (error) { setStatus(error.message || 'Could not save your username. Please try again.', true); }
     finally { usernameSubmit.disabled = false; }
   });
-  modeButton.addEventListener('click', () => { setMode(currentMode === 'signin' ? 'signup' : 'signin'); setVerificationPending(false); setStatus(''); });
+  modeButton.addEventListener('click', () => {
+    if (!authControlsReady()) return;
+    setMode(currentMode === 'signin' ? 'signup' : 'signin');
+    setVerificationPending(false);
+    setStatus('');
+  });
   resendButton.addEventListener('click', async () => {
+    if (!authControlsReady()) return;
     if (!email.checkValidity()) { email.reportValidity(); return; }
     resendButton.disabled = true;
     setStatus('Requesting another confirmation email…');

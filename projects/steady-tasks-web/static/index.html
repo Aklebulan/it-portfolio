@@ -84,10 +84,10 @@
       <form id="auth-form" class="auth-form">
         <label class="field" for="auth-email"><span id="identity-label">Email or username</span><input id="auth-email" type="text" autocomplete="username" maxlength="254" required></label>
         <label class="field" for="auth-password"><span>Password</span><input id="auth-password" type="password" autocomplete="current-password" minlength="8" required></label>
-        <button id="auth-submit" class="primary" type="submit">Sign in</button>
+        <button id="auth-submit" class="primary" type="submit" disabled>Sign in</button>
       </form>
-      <button id="auth-mode" class="text-button auth-mode" type="button">New here? Create an account</button>
-      <button id="auth-resend" class="text-button auth-resend" type="button" hidden>Resend confirmation email</button>
+      <button id="auth-mode" class="text-button auth-mode" type="button" disabled>New here? Create an account</button>
+      <button id="auth-resend" class="text-button auth-resend" type="button" hidden disabled>Resend confirmation email</button>
       <section id="username-setup" class="username-setup" hidden aria-labelledby="username-heading">
         <h2 id="username-heading">Choose your username</h2>
         <p>Set a unique username to finish signing in. Your tasks stay with this account.</p>
@@ -100,7 +100,7 @@
     </section>
     <main id="app-content" hidden>
       <section class="hero">
-        <div><p class="eyebrow">A little progress, one task at a time</p><h1>Make space for<br><em>what matters.</em></h1><p class="intro">A calm place for tasks, clear deadlines, and the time in between.</p></div>
+        <div><p id="welcome-message" class="eyebrow welcome-message" aria-live="polite">Welcome back</p><p class="eyebrow">A little progress, one task at a time</p><h1>Make space for<br><em>what matters.</em></h1><p class="intro">A calm place for tasks, clear deadlines, and the time in between.</p></div>
         <div class="today-card">
           <span class="card-label">YOUR OVERVIEW</span>
           <div class="overview">
