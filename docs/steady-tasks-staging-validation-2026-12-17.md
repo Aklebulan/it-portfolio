@@ -56,3 +56,10 @@ This file intentionally contains no credentials, tokens, deploy hooks, personal 
 - No environment settings, database, application code, or deployment were changed. The new audit note is in `docs/`, outside the Render root, so it did not trigger a service deploy.
 
 **Decision gate:** keep release status **BLOCKED**. Before any code push, prepare the exact reviewed candidate and migration/rollback plan: a push under this root can deploy automatically. Before any hosted setting change or SQL, require explicit approval, confirm the target project in its dashboard, and establish migration state and rollback.
+
+## 2026-12-18 06:32 EAT — username UI, E2E, and permission findings
+
+- **Origin and test evidence:** The active local candidate's username-only UI passed mocked VM tests and a mocked Chromium DOM harness. Full server-backed E2E timed out; its cause is not established. The 56 local pytest passes were recorded before adding the separate permission-migration test, so they do not establish a pass of the current complete test set. The proposed migration's disposable PostgreSQL 17 test passed. These are local results only.
+- **Staging database state:** Catalog findings show the username-related database objects present but no migration ledger. The service role has no `SELECT` grant and has an excessive `TRUNCATE` grant. A local-only proposed migration revokes all privileges on `public.account_usernames` from `service_role` and grants only `SELECT`; it has not been applied to hosted staging. Confirm its exact effects against reviewed hosted grants before any SQL.
+- **Security and configuration status:** Global spray protection and per-username lockouts remain unresolved. Staging Upstash configuration and server secrets remain unverified. No hosted configuration, SQL, application code, or deployment was changed.
+- **Current disposition:** Release remains **BLOCKED**. Keep ST-03/ST-04, ST-05, ST-09, and ST-11 open pending full server-backed and hosted verification. Documentation only; production and hosted services remain untouched.
