@@ -76,12 +76,17 @@ class UsernameReadinessTests(unittest.TestCase):
                     upstream.assert_not_called()
 
     def test_missing_ip_trust_configuration_disables_username_setup_before_network_calls(self):
-        with patch.dict(os.environ, {"LOGIN_CLIENT_IP_MODE": ""}):
-            with patch("app.upstream") as upstream:
-                with self.assertRaises(app.ApiError) as error:
-                    app.username_feature_config()
-        self.assertEqual(error.exception.status, 503)
-        upstream.assert_not_called()
+        cases = (
+            {"LOGIN_CLIENT_IP_MODE": ""},
+            {"LOGIN_CLIENT_IP_MODE": "render_cf_connecting_ip", "LOGIN_TRUSTED_PROXY_CIDRS": ""},
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides), patch.dict(os.environ, overrides):
+                with patch("app.upstream") as upstream:
+                    with self.assertRaises(app.ApiError) as error:
+                        app.username_feature_config()
+                self.assertEqual(error.exception.status, 503)
+                upstream.assert_not_called()
 
     def test_missing_migration_table_fails_closed_before_username_lookup(self):
         def missing_table(method, url, headers, payload=None):

@@ -243,19 +243,33 @@ class UsernameAuthHttpTests(unittest.TestCase):
         with patch.dict(os.environ, {"LOGIN_CLIENT_IP_MODE": "socket"}, clear=True):
             self.assertEqual(app.trusted_login_client_ip(handler), "198.51.100.4")
 
-    def test_render_ingress_header_requires_one_literal_client_ip(self):
+    def test_render_ingress_header_requires_trusted_peer_and_one_literal_client_ip(self):
         from http.client import parse_headers
         from io import BytesIO
         def headers(raw): return parse_headers(BytesIO(raw))
-        with patch.dict(os.environ, {"LOGIN_CLIENT_IP_MODE": "render_cf_connecting_ip"}, clear=True):
+        env = {"LOGIN_CLIENT_IP_MODE": "render_cf_connecting_ip", "LOGIN_TRUSTED_PROXY_CIDRS": "10.0.0.0/8"}
+        with patch.dict(os.environ, env, clear=True):
             valid = SimpleNamespace(client_address=("10.0.0.2", 1234), headers=headers(b"CF-Connecting-IP: 203.0.113.8\r\n\r\n"))
             self.assertEqual(app.trusted_login_client_ip(valid), "203.0.113.8")
+            untrusted = SimpleNamespace(client_address=("198.51.100.4", 1234), headers=valid.headers)
+            with self.assertRaises(app.ApiError):
+                app.trusted_login_client_ip(untrusted)
             for raw in (b"\r\n", b"CF-Connecting-IP: 203.0.113.8, 192.0.2.4\r\n\r\n",
                         b"CF-Connecting-IP: 192.0.2.4\r\nCF-Connecting-IP: 203.0.113.8\r\n\r\n",
                         b"CF-Connecting-IP: not-an-ip\r\n\r\n"):
                 handler = SimpleNamespace(client_address=("10.0.0.2", 1234), headers=headers(raw))
                 with self.subTest(raw=raw), self.assertRaises(app.ApiError):
                     app.trusted_login_client_ip(handler)
+
+    def test_render_ingress_header_without_verified_proxy_cidrs_fails_closed(self):
+        from http.client import parse_headers
+        from io import BytesIO
+        handler = SimpleNamespace(client_address=("10.0.0.2", 1234),
+                                  headers=parse_headers(BytesIO(b"CF-Connecting-IP: 203.0.113.8\r\n\r\n")))
+        with patch.dict(os.environ, {"LOGIN_CLIENT_IP_MODE": "render_cf_connecting_ip"}, clear=True):
+            with self.assertRaises(app.ApiError) as error:
+                app.trusted_login_client_ip(handler)
+        self.assertEqual(error.exception.status, 503)
 
     def test_proxy_ip_header_requires_trusted_peer_and_one_literal_address(self):
         from http.client import parse_headers
@@ -277,6 +291,36 @@ class UsernameAuthHttpTests(unittest.TestCase):
                 ambiguous = SimpleNamespace(client_address=trusted.client_address, headers=headers(raw))
                 with self.subTest(raw=raw), self.assertRaises(app.ApiError):
                     app.trusted_login_client_ip(ambiguous)
+
+    def test_proxy_trust_rejects_wildcard_cidr(self):
+        env = {"LOGIN_CLIENT_IP_MODE": "render_cf_connecting_ip", "LOGIN_TRUSTED_PROXY_CIDRS": "0.0.0.0/0"}
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(app.ApiError) as error:
+                app.login_ip_trust_config()
+        self.assertEqual(error.exception.status, 503)
+
+    def test_proxy_trust_rejects_split_wildcards(self):
+        for cidrs in ("0.0.0.0/1,128.0.0.0/1", "::/1,8000::/1"):
+            env = {"LOGIN_CLIENT_IP_MODE": "render_cf_connecting_ip", "LOGIN_TRUSTED_PROXY_CIDRS": cidrs}
+            with self.subTest(cidrs=cidrs), patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(app.ApiError):
+                    app.login_ip_trust_config()
+
+    def test_mapped_addresses_use_canonical_peer_and_client_identity(self):
+        from http.client import parse_headers
+        from io import BytesIO
+        env = {"LOGIN_CLIENT_IP_MODE": "proxy_header", "LOGIN_TRUSTED_CLIENT_IP_HEADER": "X-Real-IP",
+               "LOGIN_TRUSTED_PROXY_CIDRS": "10.0.0.0/8"}
+        handler = SimpleNamespace(client_address=("::ffff:10.0.0.2", 1234),
+                                  headers=parse_headers(BytesIO(b"X-Real-IP: ::ffff:203.0.113.8\r\n\r\n")))
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(app.trusted_login_client_ip(handler), "203.0.113.8")
+        env = {"UPSTASH_REDIS_REST_URL": "https://redis.example.test", "UPSTASH_REDIS_REST_TOKEN": "redis-test-token"}
+        with patch.dict(os.environ, env, clear=True), patch("app.upstream", return_value=(200, {"result": [1, 1]})) as call:
+            self.distributed_limiter("user", "203.0.113.8")
+            direct_payload = call.call_args.args[3]
+            self.distributed_limiter("user", "::ffff:203.0.113.8")
+            self.assertEqual(direct_payload, call.call_args.args[3])
 
     def test_distributed_limiter_uses_atomic_pair_and_source_buckets_without_global_key(self):
         env = {"UPSTASH_REDIS_REST_URL": "https://redis.example.test", "UPSTASH_REDIS_REST_TOKEN": "redis-test-token"}
