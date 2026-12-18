@@ -25,11 +25,14 @@ create role authenticated nologin nosuperuser nobypassrls;
 create role service_role nologin nosuperuser nobypassrls;
 create role function_owner nologin nosuperuser nobypassrls;
 create role bypass_owner nologin nosuperuser bypassrls;
+create role postgres superuser;
+create role owner_controlled nologin nosuperuser nobypassrls;
 create schema auth;
 create table auth.users(id uuid primary key);
 create function auth.uid() returns uuid language sql stable as \$\$ select null::uuid \$\$;
 create table public.tasks(id uuid primary key,user_id uuid not null,title text not null,created_at timestamptz not null default now(),deadline timestamptz not null,completed_at timestamptz);
 \ir $ORIGINAL
+alter function public.prepare_reminder_delivery(uuid,uuid) owner to postgres;
 \ir $CANDIDATE
 alter table public.tasks enable row level security;
 alter table public.tasks force row level security;
@@ -44,6 +47,28 @@ select x.job_id,t.id,t.deadline,'40000000-0000-0000-0000-000000000001','leased',
 from (values ('20000000-0000-0000-0000-000000000001'::uuid,'10000000-0000-0000-0000-000000000001'::uuid,'30000000-0000-0000-0000-000000000001'::uuid),('20000000-0000-0000-0000-000000000002'::uuid,'10000000-0000-0000-0000-000000000002'::uuid,'30000000-0000-0000-0000-000000000002'::uuid)) x(job_id,task_id,token) join public.tasks t on t.id=x.task_id;
 SQL
 "${PSQL[@]}" -f "$TMP/setup.sql" > "$TMP/setup.log"
+owner_snapshot() { "${PSQL[@]}" -qAt -c "select r.rolname||':'||md5(p.prosrc)||':'||coalesce(p.proacl::text,'NULL') from pg_proc p join pg_roles r on r.oid=p.proowner where p.oid='public.prepare_reminder_delivery(uuid,uuid)'::regprocedure"; }
+expect_owner_rejected() {
+  local label="$1" expected="$2" before after
+  before="$(owner_snapshot)"
+  if "${PSQL[@]}" -f "$CANDIDATE" >"$TMP/owner-$label.log" 2>&1; then
+    echo "FAIL: migration 001 accepted owner case $label" >&2; exit 1
+  fi
+  grep -Fq "$expected" "$TMP/owner-$label.log" || { echo "FAIL: migration 001 rejected $label for an unexpected reason" >&2; cat "$TMP/owner-$label.log" >&2; exit 1; }
+  after="$(owner_snapshot)"
+  [[ "$after" == "$before" ]] || { echo "FAIL: rejected owner case $label changed function body/owner/ACL" >&2; exit 1; }
+  echo "PASS: migration 001 rejects $label without partial changes."
+}
+for bad_owner in function_owner bypass_owner; do
+  "${PSQL[@]}" -c "alter function public.prepare_reminder_delivery(uuid,uuid) owner to $bad_owner" >/dev/null
+  expect_owner_rejected "$bad_owner" 'function owner must be the allowlisted postgres role'
+  "${PSQL[@]}" -c 'alter function public.prepare_reminder_delivery(uuid,uuid) owner to postgres' >/dev/null
+done
+"${PSQL[@]}" -c 'grant postgres to owner_controlled' >/dev/null
+expect_owner_rejected 'membership-bypass' 'non-superuser role owner_controlled can assume or inherit the function owner'
+"${PSQL[@]}" -c 'revoke postgres from owner_controlled' >/dev/null
+"${PSQL[@]}" -f "$CANDIDATE" >/dev/null
+echo 'PASS: migration 001 accepts the expected postgres owner and safe reapplication.'
 cat > "$TMP/check_acl.sql" <<'SQL'
 DO $$ declare f oid := 'public.prepare_reminder_delivery(uuid,uuid)'::regprocedure; pub boolean; begin
 select exists(select 1 from pg_proc p,lateral aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a where p.oid=f and a.grantee=0 and a.privilege_type='EXECUTE') into pub;

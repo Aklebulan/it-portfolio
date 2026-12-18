@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Isolated PostgreSQL integration test. Creates a throwaway local cluster and
-# applies the repository migrations; it never connects to hosted services.
+# Isolated PostgreSQL adversarial integration scenarios for migrations 002-004.
+# This is deliberately not a chronological full replay; it never connects to hosted services.
+# See test_chronological_migration_rehearsal.sh for fresh-ledger timestamp order.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,27 +32,49 @@ PSQL=("$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -U "$(id -un)
 create role anon nologin;
 create role authenticated nologin;
 create role service_role nologin;
+create role postgres superuser login;
+create role owner_plain nologin;
+create role owner_bypass nologin bypassrls;
+create role owner_controlled nologin;
 create schema auth;
 create table auth.users(id uuid primary key,email_confirmed_at timestamptz);
 create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('test.uid',true),'')::uuid $$;
 SQL
+# Apply the migration chain as the allowlisted owner, matching the deployment
+# identity instead of initdb's arbitrary OS-account superuser.
+PSQL=("$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -U postgres -d postgres)
 
 for migration in \
   "$ROOT"/supabase/migrations/202612120001_tasks.sql \
   "$ROOT"/supabase/migrations/202612140001_account_usernames.sql \
-  "$ROOT"/supabase/migrations/202612140002_phone_web_push.sql \
-  "$ROOT"/supabase/migrations/202612170001_prepare_reminder_delivery_owner_guard.sql; do
+  "$ROOT"/supabase/migrations/202612140002_phone_web_push.sql; do
   "${PSQL[@]}" -f "$migration" >/dev/null
 done
+# Model the documented hosted owner explicitly; initdb uses the current OS
+# account instead, so the disposable fixture must not inherit that alias.
+"${PSQL[@]}" <<'SQL'
+alter function public.prepare_reminder_delivery(uuid,uuid) owner to postgres;
+SQL
+"${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170001_prepare_reminder_delivery_owner_guard.sql" >/dev/null
+"${PSQL[@]}" <<'SQL'
+alter table public.tasks owner to postgres;
+alter table public.reminder_push_subscriptions owner to postgres;
+alter table public.reminder_outbox owner to postgres;
+SQL
 
 # Migration 002 must reject a missing or altered parent CASCADE FK before
 # changing anything. Compare relevant catalog/comment/function state across
 # each expected failure, then restore the disposable fixture to baseline.
 snapshot_002_sql=$(cat <<'SQL'
 select
-  coalesce((select string_agg(c.conname||':'||pg_get_constraintdef(c.oid),';' order by c.conname)
+  coalesce((select string_agg(c.conname||':'||pg_get_constraintdef(c.oid)||':'||c.convalidated::text||':'||
+      c.condeferrable::text||':'||c.condeferred::text||':'||c.confmatchtype::text||':'||c.confupdtype::text||':'||
+      c.confdeltype::text||':'||c.conkey::text||':'||c.confkey::text,';' order by c.conname)
     from pg_constraint c where c.conrelid='public.reminder_outbox'::regclass
       and c.conname in ('reminder_outbox_task_id_fkey','reminder_outbox_destination_id_fkey')),'') ||
+  '|owners=' || (select string_agg(c.relname||':'||pg_get_userbyid(c.relowner),',' order by c.relname)
+    from pg_class c where c.oid in ('public.tasks'::regclass,'public.reminder_push_subscriptions'::regclass,
+      'public.reminder_outbox'::regclass)) ||
   '|table_comment=' || coalesce(obj_description('public.reminder_outbox'::regclass,'pg_class'),'NULL') ||
   '|state_comment=' || coalesce(col_description('public.reminder_outbox'::regclass,
     (select attnum from pg_attribute where attrelid='public.reminder_outbox'::regclass and attname='state')),'NULL') ||
@@ -61,6 +84,24 @@ select
   '|enqueue_source=' || md5(pg_get_functiondef('public.enqueue_due_reminders()'::regprocedure));
 SQL
 )
+assert_002_reject() {
+  local label="$1" mutation="$2" restore="$3" expected="$4"
+  "${PSQL[@]}" -c "$mutation" >/dev/null
+  local state_before state_after
+  state_before=$("${PSQL[@]}" -Atc "$snapshot_002_sql")
+  if "${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170002_reminder_delivery_send_fence.sql" >"$TMP/$label.log" 2>&1; then
+    echo "FAIL: migration 002 accepted adversarial case $label" >&2; exit 1
+  fi
+  if ! grep -Fq "$expected" "$TMP/$label.log"; then
+    echo "FAIL: migration 002 rejected $label for an unexpected reason" >&2; cat "$TMP/$label.log" >&2; exit 1
+  fi
+  state_after=$("${PSQL[@]}" -Atc "$snapshot_002_sql")
+  if [[ "$state_after" != "$state_before" ]]; then
+    echo "FAIL: rejected migration 002 case $label left partial changes" >&2; exit 1
+  fi
+  "${PSQL[@]}" -c "$restore" >/dev/null
+  echo "PASS: migration 002 rejects $label without partial changes."
+}
 "${PSQL[@]}" -c 'alter table public.reminder_outbox drop constraint reminder_outbox_destination_id_fkey' >/dev/null
 state_before=$("${PSQL[@]}" -Atc "$snapshot_002_sql")
 if "${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170002_reminder_delivery_send_fence.sql" >"$TMP/missing-fk.log" 2>&1; then
@@ -95,10 +136,154 @@ alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey;
 alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey
   foreign key(task_id) references public.tasks(id) on delete cascade;
 SQL
+fk_error='outbox deletion constraints must be the validated task/subscription CASCADE pair'
+assert_002_reject 'fk-update-action' \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on update cascade on delete cascade" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade" "$fk_error"
+assert_002_reject 'fk-match-type' \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) match full on delete cascade" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade" "$fk_error"
+assert_002_reject 'fk-deferrability' \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade deferrable initially deferred" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade" "$fk_error"
+assert_002_reject 'fk-unvalidated' \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade not valid" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade" "$fk_error"
+assert_002_reject 'fk-wrong-parent-column' \
+  "alter table public.tasks add column fk_probe uuid; update public.tasks set fk_probe=id; alter table public.tasks add constraint tasks_fk_probe_key unique(fk_probe); alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(fk_probe) on delete cascade" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade; alter table public.tasks drop constraint tasks_fk_probe_key; alter table public.tasks drop column fk_probe" "$fk_error"
+assert_002_reject 'fk-wrong-key-count' \
+  "alter table public.tasks add constraint tasks_fk_pair_key unique(id,deadline); alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id,scheduled_deadline) references public.tasks(id,deadline) on delete cascade" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade; alter table public.tasks drop constraint tasks_fk_pair_key" "$fk_error"
+owner_002_reject='reminder tables must share the allowlisted postgres owner'
+for bad_owner in owner_plain owner_bypass; do
+  assert_002_reject "fk-owner-$bad_owner" \
+    "alter table public.tasks owner to $bad_owner; alter table public.reminder_push_subscriptions owner to $bad_owner; alter table public.reminder_outbox owner to $bad_owner" \
+    'alter table public.tasks owner to postgres; alter table public.reminder_push_subscriptions owner to postgres; alter table public.reminder_outbox owner to postgres' \
+    "$owner_002_reject"
+done
+"${PSQL[@]}" -c 'grant postgres to owner_controlled' >/dev/null
+assert_002_reject 'fk-owner-membership-bypass' \
+  'select 1' 'select 1' \
+  'non-superuser role owner_controlled can assume or inherit the reminder-table owner'
+"${PSQL[@]}" -c 'revoke postgres from owner_controlled' >/dev/null
 "${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170002_reminder_delivery_send_fence.sql" >/dev/null
 if [[ "$("${PSQL[@]}" -Atc "select count(*) from pg_constraint where conrelid='public.reminder_outbox'::regclass and contype='f' and convalidated and confdeltype='c' and ((conname='reminder_outbox_task_id_fkey' and confrelid='public.tasks'::regclass) or (conname='reminder_outbox_destination_id_fkey' and confrelid='public.reminder_push_subscriptions'::regclass))")" != 2 ]]; then
   echo 'FAIL: migration 002 did not retain both validated parent CASCADE FKs' >&2; exit 1
 fi
+# Exercise migration 003 against a live, valid terminal row so any rejected
+# migration that reaches cleanup/compaction would leave a detectable data change.
+"${PSQL[@]}" <<'SQL'
+insert into auth.users(id,email_confirmed_at) values
+ ('00000000-0000-0000-0000-000000009901',clock_timestamp());
+insert into public.tasks(id,user_id,title,deadline) values
+ ('00000000-0000-0000-0000-000000009902','00000000-0000-0000-0000-000000009901','fk validation probe',clock_timestamp()-interval '1 day');
+insert into public.reminder_push_subscriptions(id,user_id,endpoint,p256dh,auth_secret) values
+ ('00000000-0000-0000-0000-000000009903','00000000-0000-0000-0000-000000009901',
+  'https://fcm.googleapis.com/fk-validation-probe',repeat('a',40),repeat('b',16));
+insert into public.reminder_outbox(task_id,scheduled_deadline,destination_id,state,attempts,sent_at,created_at,updated_at)
+ select t.id,t.deadline,s.id,'sent',7,clock_timestamp()-interval '5 days',clock_timestamp()-interval '6 days',clock_timestamp()-interval '5 days'
+ from public.tasks t cross join public.reminder_push_subscriptions s
+ where t.id='00000000-0000-0000-0000-000000009902' and s.id='00000000-0000-0000-0000-000000009903';
+SQL
+snapshot_003_sql=$(cat <<'SQL'
+select
+  coalesce((select string_agg(c.conname||':'||pg_get_constraintdef(c.oid)||':'||c.convalidated::text||':'||
+      c.condeferrable::text||':'||c.condeferred::text||':'||c.confmatchtype::text||':'||c.confupdtype::text||':'||
+      c.confdeltype::text||':'||c.conkey::text||':'||c.confkey::text,';' order by c.conname)
+    from pg_constraint c where c.conrelid='public.reminder_outbox'::regclass and c.contype='f'),'') ||
+  '|owners=' || (select string_agg(c.relname||':'||pg_get_userbyid(c.relowner),',' order by c.relname)
+    from pg_class c where c.oid in ('public.tasks'::regclass,'public.reminder_push_subscriptions'::regclass,
+      'public.reminder_outbox'::regclass)) ||
+  '|account_fks=' || coalesce((select string_agg(c.conname||':'||pg_get_constraintdef(c.oid)||':'||
+      c.convalidated::text||':'||c.condeferrable::text||':'||c.condeferred::text||':'||
+      c.confmatchtype::text||':'||c.confupdtype::text||':'||c.confdeltype::text||':'||
+      c.conkey::text||':'||c.confkey::text,';' order by c.conrelid,c.conname)
+    from pg_constraint c where c.contype='f'
+      and c.conrelid in ('public.tasks'::regclass,'public.reminder_push_subscriptions'::regclass)), '') ||
+  '|probe_row=' || coalesce((select concat_ws(':',state,attempts,lease_token,lease_expires_at,last_error_class,
+      created_at,updated_at,sent_at) from public.reminder_outbox where task_id='00000000-0000-0000-0000-000000009902'),'NULL') ||
+  '|table_comment=' || coalesce(obj_description('public.reminder_outbox'::regclass,'pg_class'),'NULL') ||
+  '|trigger=' || (select count(*)::text from pg_trigger where tgrelid='public.reminder_outbox'::regclass
+    and tgname='reminder_outbox_compact_terminal_metadata' and not tgisinternal) ||
+  '|function=' || (to_regprocedure('public.compact_terminal_reminder_delivery()') is not null)::text;
+SQL
+)
+assert_003_reject() {
+  local label="$1" mutation="$2" restore="$3" expected="$4"
+  "${PSQL[@]}" -c "$mutation" >/dev/null
+  local state_before state_after
+  state_before=$("${PSQL[@]}" -Atc "$snapshot_003_sql")
+  if "${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170003_reminder_delivery_retention_compaction.sql" >"$TMP/$label.log" 2>&1; then
+    echo "FAIL: migration 003 accepted adversarial case $label" >&2; exit 1
+  fi
+  if ! grep -Fq "$expected" "$TMP/$label.log"; then
+    echo "FAIL: migration 003 rejected $label for an unexpected reason" >&2; cat "$TMP/$label.log" >&2; exit 1
+  fi
+  state_after=$("${PSQL[@]}" -Atc "$snapshot_003_sql")
+  if [[ "$state_after" != "$state_before" ]]; then
+    echo "FAIL: rejected migration 003 case $label left partial changes" >&2; exit 1
+  fi
+  "${PSQL[@]}" -c "$restore" >/dev/null
+  echo "PASS: migration 003 rejects $label without partial changes."
+}
+retention_fk_error='outbox task/subscription foreign keys are neither absent nor the expected CASCADE pair'
+assert_003_reject 'retention-fk-update-action' \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on update cascade on delete cascade" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade" "$retention_fk_error"
+assert_003_reject 'retention-fk-match-type' \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) match full on delete cascade" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade" "$retention_fk_error"
+assert_003_reject 'retention-fk-deferrability' \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade deferrable initially deferred" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade" "$retention_fk_error"
+assert_003_reject 'retention-fk-unvalidated' \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade not valid" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade" "$retention_fk_error"
+assert_003_reject 'retention-fk-wrong-parent-column' \
+  "alter table public.tasks add column fk_probe uuid; update public.tasks set fk_probe=id; alter table public.tasks add constraint tasks_fk_probe_key unique(fk_probe); alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(fk_probe) on delete cascade" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade; alter table public.tasks drop constraint tasks_fk_probe_key; alter table public.tasks drop column fk_probe" "$retention_fk_error"
+assert_003_reject 'retention-fk-wrong-key-count' \
+  "alter table public.tasks add constraint tasks_fk_pair_key unique(id,deadline); alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id,scheduled_deadline) references public.tasks(id,deadline) on delete cascade" \
+  "alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey foreign key(task_id) references public.tasks(id) on delete cascade; alter table public.tasks drop constraint tasks_fk_pair_key" "$retention_fk_error"
+parent_fk_error='task/subscription account CASCADE foreign keys differ from baseline'
+assert_003_reject 'retention-account-fk-update-action' \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) on update cascade on delete cascade" \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) on delete cascade" "$parent_fk_error"
+assert_003_reject 'retention-account-fk-match-type' \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) match full on delete cascade" \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) on delete cascade" "$parent_fk_error"
+assert_003_reject 'retention-account-fk-deferrability' \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) on delete cascade deferrable initially deferred" \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) on delete cascade" "$parent_fk_error"
+assert_003_reject 'retention-account-fk-unvalidated' \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) on delete cascade not valid" \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) on delete cascade" "$parent_fk_error"
+assert_003_reject 'retention-account-fk-wrong-parent-column' \
+  "alter table auth.users add column fk_probe uuid; update auth.users set fk_probe=id; alter table auth.users add constraint auth_users_fk_probe_key unique(fk_probe); alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(fk_probe) on delete cascade" \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) on delete cascade; alter table auth.users drop constraint auth_users_fk_probe_key; alter table auth.users drop column fk_probe" "$parent_fk_error"
+assert_003_reject 'retention-account-fk-wrong-key-count' \
+  "alter table auth.users add column fk_probe uuid; update auth.users set fk_probe=id; alter table auth.users add constraint auth_users_fk_pair_key unique(id,fk_probe); alter table public.tasks add column fk_probe uuid; update public.tasks set fk_probe=user_id; alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id,fk_probe) references auth.users(id,fk_probe) on delete cascade" \
+  "alter table public.tasks drop constraint tasks_user_id_fkey; alter table public.tasks add constraint tasks_user_id_fkey foreign key(user_id) references auth.users(id) on delete cascade; alter table public.tasks drop column fk_probe; alter table auth.users drop constraint auth_users_fk_pair_key; alter table auth.users drop column fk_probe" "$parent_fk_error"
+assert_003_reject 'retention-account-fk-wrong-delete-action' \
+  "alter table public.reminder_push_subscriptions drop constraint reminder_push_subscriptions_user_id_fkey; alter table public.reminder_push_subscriptions add constraint reminder_push_subscriptions_user_id_fkey foreign key(user_id) references auth.users(id) on delete restrict" \
+  "alter table public.reminder_push_subscriptions drop constraint reminder_push_subscriptions_user_id_fkey; alter table public.reminder_push_subscriptions add constraint reminder_push_subscriptions_user_id_fkey foreign key(user_id) references auth.users(id) on delete cascade" "$parent_fk_error"
+owner_003_reject='reminder tables must share the allowlisted postgres owner'
+for bad_owner in owner_plain owner_bypass; do
+  assert_003_reject "retention-owner-$bad_owner" \
+    "alter table public.tasks owner to $bad_owner; alter table public.reminder_push_subscriptions owner to $bad_owner; alter table public.reminder_outbox owner to $bad_owner" \
+    'alter table public.tasks owner to postgres; alter table public.reminder_push_subscriptions owner to postgres; alter table public.reminder_outbox owner to postgres' \
+    "$owner_003_reject"
+done
+"${PSQL[@]}" -c 'grant postgres to owner_controlled' >/dev/null
+assert_003_reject 'retention-owner-membership-bypass' \
+  'select 1' 'select 1' \
+  'non-superuser role owner_controlled can assume or inherit the reminder-table owner'
+"${PSQL[@]}" -c 'revoke postgres from owner_controlled' >/dev/null
+"${PSQL[@]}" -c "delete from auth.users where id='00000000-0000-0000-0000-000000009901'" >/dev/null
+# Apply the unrelated username ACL migration here only as adversarial-test
+# setup; this placement is intentionally nonchronological and is not evidence
+# for the ordered full-replay test added separately.
 "${PSQL[@]}" -f "$ROOT/supabase/migrations/202612180001_account_usernames_service_role_select.sql" >/dev/null
 # Simulate controlled FK schema drift so migration 003's fail-closed orphan
 # and ordinary-cleanup paths can be exercised despite 002 preserving cascades.
@@ -351,4 +536,4 @@ if ! "${PSQL[@]}" -Atc "select pg_get_functiondef('public.begin_reminder_deliver
   echo 'FAIL: predecessor reapplication altered the 14-day send guard' >&2; exit 1
 fi
 echo 'PASS: reapplying predecessor 002 fails closed without removing age guards.'
-echo 'PASS: actual ordered migrations and isolated PostgreSQL scenarios completed.'
+echo 'PASS: adversarial send-fence and retention PostgreSQL scenarios completed; this script is not a chronological full replay.'
