@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import sys
 import threading
@@ -185,19 +186,24 @@ def distributed_login_rate_limited(username):
             or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment):
         raise ApiError(503, "Username sign-in is not configured yet.")
     name_digest = hmac.new(token.encode(), ("username:" + username.lower()).encode(), hashlib.sha256).hexdigest()
-    # One Lua execution makes the two fixed-window counters indivisible. Repair
-    # missing TTLs too, so a stray persistent key cannot permanently lock auth.
+    # One Lua execution makes the counters indivisible. Repair missing TTLs too,
+    # so a stray persistent key cannot permanently lock auth. A name already
+    # over its threshold still gets rejected, but further repeats do not drain
+    # the shared spray budget and lock out unrelated usernames.
     script = (
         "local name_count=redis.call('INCR',KEYS[1]); "
         "if name_count==1 or redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; "
-        "local global_count=redis.call('INCR',KEYS[2]); "
+        "local global_count; "
+        "if name_count<=tonumber(ARGV[2]) then "
+        "global_count=redis.call('INCR',KEYS[2]); "
         "if global_count==1 or redis.call('TTL',KEYS[2])<0 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; "
+        "else global_count=tonumber(redis.call('GET',KEYS[2]) or '1'); end; "
         "return {name_count,global_count}"
     )
     status, result = upstream("POST", endpoint, {
         "Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"
     }, ["EVAL", script, "2", "steady:username-login:name:" + name_digest,
-        "steady:username-login:global", str(LOGIN_WINDOW_SECONDS)])
+        "steady:username-login:global", str(LOGIN_WINDOW_SECONDS), str(LOGIN_USERNAME_MAX_ATTEMPTS)])
     counts = result.get("result") if isinstance(result, dict) else None
     if (status != 200 or not isinstance(counts, list) or len(counts) != 2
             or any(type(count) is not int or count < 1 for count in counts)):
@@ -298,9 +304,12 @@ def claim_username(token, requested):
         raise ApiError(401, "Your session is no longer valid. Sign in again.")
     if status in (400, 409):
         raise ApiError(409, "That username is unavailable. Choose another one.")
-    if status < 200 or status >= 300:
-        raise ApiError(503, "Could not save your username right now. Please try again.")
-    return {"username": requested}
+    if status < 200 or status >= 300 or not isinstance(result, str) or result != requested:
+        # A successful HTTP status alone does not prove that the RPC returned
+        # the expected claim. The row may have been created despite a malformed
+        # response, so the client should refresh its username status before retry.
+        raise ApiError(503, "Could not confirm your username. Refresh and check before trying again.")
+    return {"username": result}
 
 
 def username_login(handler, obj):
@@ -339,13 +348,17 @@ def username_login(handler, obj):
     email = None
     if known_username and (user.get("email_confirmed_at") or user.get("confirmed_at")):
         email = user.get("email") if isinstance(user.get("email"), str) else None
-    # Unknown and unverified names use a synthetic address and the same
-    # generic failed-password path as a wrong password for an existing name.
-    auth_email = email or (username.lower() + "@invalid-usernames.invalid")
+    # Only a resolved, confirmed account may receive the submitted password.
+    # Unknown and unverified names get fresh dummy credentials; never let a
+    # pre-existing/colliding synthetic Auth account authenticate the request.
+    verified_identity = bool(email)
+    auth_email = email if verified_identity else "unknown-" + secrets.token_hex(16) + "@invalid.invalid"
+    auth_password = password if verified_identity else secrets.token_urlsafe(32)
     status, result = upstream("POST", base + "/auth/v1/token?grant_type=password", {
         "apikey": public_key, "Content-Type": "application/json", "Accept": "application/json"
-    }, {"email": auth_email, "password": password})
-    if status < 200 or status >= 300 or not isinstance(result, dict) or not result.get("access_token") or not result.get("refresh_token"):
+    }, {"email": auth_email, "password": auth_password})
+    if (not verified_identity or status < 200 or status >= 300 or not isinstance(result, dict)
+            or not result.get("access_token") or not result.get("refresh_token")):
         # A short floor reduces small deterministic timing differences. Network
         # variance can still leak timing, so distributed limits remain required.
         remaining = USERNAME_FAILURE_MIN_SECONDS - (time.monotonic() - failure_started)
