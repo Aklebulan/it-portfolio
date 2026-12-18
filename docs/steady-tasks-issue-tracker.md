@@ -130,3 +130,10 @@ An experimental local migration alternative preserves dedupe tombstones even aft
   - - Local candidate 4c4855e includes the owner fix and reproducible forward and chronological tests. Forward, chronological, security-role and send-fence SQL tests passed in disposable PostgreSQL. The historical blob was recovered locally, but its remote provenance is unverified. The chronological ledger is synthetic. The candidate has not been published.
     - - Privacy remains blocked: parent deletion can race an already-started provider call. Uncertain-send retention has no approved bounded policy; ordinary record retention does not cover it. Do not silently retry or retain identifiers indefinitely.
       - - Staging still runs 15324d6. Service-role key scope, Redis connectivity, VAPID, scheduled worker, real-device and account-isolation checks remain open. No hosted database changes, migration or deployment were made. DO NOT DEPLOY.
+
+
+## 18 December 2026: isolated upload and permission correction
+- Origin: the seven-file candidate upload to `work/steady-owner-chronology-20261218` initially left the chronological migration rehearsal script at mode 100644 in commit `e274804`.
+- Resolution and evidence: after GitHub CLI authorization, mode-only commit `d183cc4` restored 100755. A fresh fetch showed its complete Git tree exactly matched local candidate `909fc67` (tree `7b8226be39bed2689f5d8a87ae489af727aa7e0c`).
+- Status: upload permissions resolved; release remains BLOCKED / DO NOT DEPLOY. Staging runs old commit `15324d6`; Redis and VAPID configuration, verified backup and restore, migration ledger reconciliation, hosted security checks, real sign-in and push delivery remain open. Uncertain-send retention and deletion race policy also remain open. No hosted migration or deployment was performed.
+- Closure tests: verify required staging dependencies and isolated credentials; restore a verified backup, reconcile migrations without blind replay, check worker draining and hosted roles, and test real account isolation, sign-in and phone push before release.
