@@ -1,6 +1,6 @@
 # Steady Tasks: issue-to-resolution and release tracker
 
-Last reviewed: 17 December 2026, Africa/Kampala. **Release status: BLOCKED.** This is an evidence log and work plan, not a claim that fixes have been deployed. Staging is separate; production and real-user data must not be changed during these checks. This public document deliberately excludes credentials, personal data and private endpoints. Never commit keys, JWTs, tokens, database connection strings, deploy hooks, or device subscription endpoints.
+Last reviewed: 18 December 2026, Africa/Kampala. **Release status: BLOCKED.** This is an evidence log and work plan, not a claim that fixes have been deployed. Staging is separate; production and real-user data must not be changed during these checks. This public document deliberately excludes credentials, personal data and private endpoints. Never commit keys, JWTs, tokens, database connection strings, deploy hooks, or device subscription endpoints.
 
 ## How to read the tracker
 
@@ -23,6 +23,7 @@ Each item links its origin/evidence to the proposed remedy, current state, and a
 - **Origin/evidence:** The older unknown-username path could use a predictable synthetic email plus the submitted password, potentially accepting a matching synthetic account. This is an authentication security issue, not merely a display problem.
 - **Solution implemented locally:** For unknown or unverified usernames, `app.py` generates random dummy credentials and discards any returned grant; only a verified resolved user uses their actual email. A shared username/global Redis limiter is also present. Review the actual diff and test it before promoting it to staging.
 - **Closure evidence:** Auth unit tests for unknown/unverified names and a synthetic-account collision pass; hosted isolated staging tests confirm unknown identities cannot receive a session; security review approves. Local mocked username/auth-readiness tests passed; this does **not** prove the hosted version is protected. **Status: MITIGATED LOCALLY; OPEN FOR RELEASE.**
+- **18 December 2026 local update:** Username-only UI changes in the active candidate passed mocked VM tests and a mocked Chromium DOM harness. These are local/mock-only checks; the full server-backed E2E timed out. No hosted auth behavior or deployment is verified. See the dated staging-validation entry.
 
 ## ST-04 — Username-existence timing leak
 
