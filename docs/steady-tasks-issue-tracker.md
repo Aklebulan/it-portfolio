@@ -76,3 +76,15 @@ Production stays unchanged until security, migration, staging and release checks
 ### 2026-12-18: executable permissions restored
 
 The three scripts lost executable mode during publication (100644 instead of 100755). Commit f9c005cbff2529dd106cee2d1be7e9e0dc9126b6 restores only those modes, with no content changes. After fetching the work branch, all three entries were verified as 100755 and the remote tree matched the local candidate. The prior local results remain 92 Python and 10 simulated browser checks; they do not prove hosted behavior. Release remains blocked pending staging service and Redis verification, migration reconciliation, security review, real sign-in and phone-push delivery. No deployment was performed.
+
+
+### 18 Dec 2026: privileged upstream redirect blocker
+
+A local review reproduced the app's generic upstream HTTP helper following redirects and forwarding dummy Authorization and apikey credentials to a second server. The isolated candidate now rejects upstream redirects and returns a 503 without following them. New local integration tests exercise GET and POST with 301, 302, 303, 307 and 308 redirects and assert that the target is never contacted; ordinary successful and error responses are also checked. This fix is local pending final regression results and publication. Hosted staging, database grants/migrations, trusted-proxy behavior, Redis and actual phone-push delivery are not yet verified. DO NOT DEPLOY until these gates pass. Production was not changed.
+
+
+### 18 Dec 2026: migration safety and upload alignment
+
+Read-only preflight on the staging Supabase project found 0 outbox rows, so 0 orphan, terminal and active-lease rows at the time of checking. The migration ledger is absent. The existing prepare function matches migration 001's original body fingerprint; 004 cannot be applied directly because its predecessor functions and trigger are absent. Migration 003 deletes orphan outbox rows and clears non-key terminal metadata; cascades remove dedupe keys on parent deletion. Document and reconcile this lifecycle with migration 002 before any write. The 004 comment says 720-hour cleanup is not approved, although Trent approved 30-day ordinary-record cleanup; reconcile implementation and wording, without expanding the approval to sending/uncertain records.
+
+Three disposable, local-only PostgreSQL migration/security suites passed. A synthetic rollback probe confirmed that a forced migration-003 error rolls back orphan deletion and schema changes; a successful run deleted two orphan examples and retained a valid compacted terminal example. These do not prove a live migration safe. No hosted migration was run. Earlier attempts to upload local commit 21a2151 failed. Publication of its tested files is being retried via the GitHub interface; verify the candidate branch tip and file contents independently. DO NOT DEPLOY until publication and remaining gates are verified.
