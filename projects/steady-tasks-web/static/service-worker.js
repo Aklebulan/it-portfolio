@@ -1,12 +1,9 @@
 'use strict';
 
 self.addEventListener('push', event => {
-  let data = {};
-  try { data = event.data ? event.data.json() : {}; } catch { data = {}; }
-  const title = typeof data.title === 'string' && data.title.length <= 80 ? data.title : 'Steady Tasks reminder';
-  const body = typeof data.body === 'string' && data.body.length <= 160 ? data.body : 'A task deadline has arrived. Open Steady Tasks to review it.';
-  event.waitUntil(self.registration.showNotification(title, {
-    body,
+  // Ignore provider payload content: task details must never reach the OS notification.
+  event.waitUntil(self.registration.showNotification('Steady Tasks reminder', {
+    body: 'A task deadline has arrived. Open Steady Tasks to review it.',
     icon: '/push-icon.svg',
     badge: '/push-icon.svg',
     data: { url: '/' },
