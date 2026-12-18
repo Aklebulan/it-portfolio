@@ -12,8 +12,8 @@
   <link rel="stylesheet" href="style.css?v=5">
   <link rel="stylesheet" href="style-settings.css?v=4">
   <link rel="stylesheet" href="style-trophies.css?v=4">
-  <link rel="stylesheet" href="auth.css?v=4">
-  <script src="app-auth.js?v=4" defer></script>
+  <link rel="stylesheet" href="auth.css?v=5">
+  <script src="app-auth.js?v=6" defer></script>
   <script src="app.js?v=4" defer></script>
   <script src="app-settings.js?v=4" defer></script>
   <script src="push-settings.js?v=1" defer></script>
@@ -84,6 +84,7 @@
       <form id="auth-form" class="auth-form">
         <label class="field" for="auth-email"><span id="identity-label">Email or username</span><input id="auth-email" type="text" autocomplete="username" maxlength="254" required></label>
         <label class="field" for="auth-password"><span>Password</span><input id="auth-password" type="password" autocomplete="current-password" minlength="8" required></label>
+        <div id="username-challenge" class="username-challenge" hidden aria-label="Security check"></div>
         <button id="auth-submit" class="primary" type="submit" disabled>Sign in</button>
       </form>
       <button id="auth-mode" class="text-button auth-mode" type="button" disabled>New here? Create an account</button>

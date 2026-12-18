@@ -9,6 +9,7 @@
   const email = document.querySelector('#auth-email');
   const password = document.querySelector('#auth-password');
   const status = document.querySelector('#auth-message');
+  const usernameChallenge = document.querySelector('#username-challenge');
   const app = document.querySelector('#app-content');
   const gate = document.querySelector('#auth-gate');
   const modeButton = document.querySelector('#auth-mode');
@@ -33,6 +34,9 @@
   let sessionRevision = 0;
   let verificationPending = false;
   let resendTimer = null;
+  let challengeLoadPromise = null;
+  let challengeWidgetId = null;
+  let challengeToken = null;
 
   // Fail closed from the first script tick; boot enables these only after the
   // public config has loaded and any saved session has been restored safely.
@@ -74,6 +78,47 @@
   function setStatus(text, isError = false) {
     status.textContent = text;
     status.classList.toggle('error', isError);
+  }
+  async function showUsernameChallenge() {
+    if (currentMode !== 'signin' || email.value.trim().includes('@')) {
+      usernameChallenge.hidden = true;
+      return;
+    }
+    const sitekey = config?.usernameChallengeSiteKey;
+    if (!sitekey) throw new Error('Username sign-in is not configured yet.');
+    usernameChallenge.hidden = false;
+    if (!window.turnstile) {
+      if (!challengeLoadPromise) {
+        challengeLoadPromise = new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+          script.async = true;
+          script.defer = true;
+          script.onload = resolve;
+          script.onerror = () => reject(new Error('The security check could not be loaded. Try again.'));
+          document.head.appendChild(script);
+        });
+      }
+      try { await challengeLoadPromise; }
+      catch (error) { challengeLoadPromise = null; throw error; }
+    }
+    if (currentMode !== 'signin' || email.value.trim().includes('@')) {
+      usernameChallenge.hidden = true;
+      return;
+    }
+    if (challengeWidgetId === null) {
+      challengeWidgetId = window.turnstile.render(usernameChallenge, {
+        sitekey,
+        action: 'username_login',
+        callback: token => { challengeToken = token; setStatus('Security check complete. Sign in to continue.'); },
+        'expired-callback': () => { challengeToken = null; setStatus('Security check expired. Complete it again.', true); },
+        'error-callback': () => { challengeToken = null; setStatus('The security check failed to load. Try again.', true); }
+      });
+    }
+  }
+  function resetUsernameChallenge() {
+    challengeToken = null;
+    if (challengeWidgetId !== null && window.turnstile?.reset) window.turnstile.reset(challengeWidgetId);
   }
   function displayUsername(value) {
     if (typeof value !== 'string') return null;
@@ -170,12 +215,12 @@
     setStatus('Email verified. Choose a username to finish setting up this account.');
     usernameInput.focus();
   }
-  function showSignedOut(message = '', expectedToken = null) {
+  function showSignedOut(message = '', expectedToken = null, clearStoredSession = true) {
     // A late 401 from an old request must not sign out a newer session.
     if (expectedToken && session?.access_token !== expectedToken) return false;
     sessionRevision += 1;
     session = null;
-    try { localStorage.removeItem(SESSION_KEY); } catch {}
+    if (clearStoredSession) { try { localStorage.removeItem(SESSION_KEY); } catch {} }
     app.hidden = true;
     gate.hidden = false;
     if (settingsButton) settingsButton.hidden = true;
@@ -189,9 +234,21 @@
     setStatus(message);
     return true;
   }
+  // localStorage is shared across tabs, but the in-memory bearer token is not.
+  // Invalidate this tab when another tab signs out or replaces/refreshes the
+  // session; preserve the new shared value so this tab cannot erase its peer's
+  // replacement login while cleaning up its own UI state.
+  window.addEventListener('storage', event => {
+    if (!session || (event.key !== SESSION_KEY && event.key !== null)) return;
+    let currentValue = null;
+    try { currentValue = JSON.stringify(session); } catch {}
+    if (event.key === SESSION_KEY && event.newValue === currentValue) return;
+    showSignedOut('Your session changed in another tab. Please sign in again.', null, false);
+  });
   function setMode(mode) {
     currentMode = mode;
     const signup = mode === 'signup';
+    if (signup) { usernameChallenge.hidden = true; resetUsernameChallenge(); }
     submitButton.textContent = signup ? 'Create account' : 'Sign in';
     modeButton.textContent = signup ? 'Already have an account? Sign in' : 'New here? Create an account';
     document.querySelector('#auth-heading').textContent = signup ? 'Create your account' : 'Welcome back';
@@ -306,6 +363,7 @@
     submitButton.disabled = true;
     modeButton.disabled = true;
     setStatus(currentMode === 'signup' ? 'Creating account…' : 'Signing in…');
+    let isUsernameLogin = false;
     try {
       if (currentMode === 'signup') {
         const redirectTo = location.origin + location.pathname;
@@ -325,9 +383,15 @@
         if (identifier.includes('@')) {
           result = await authRequest('token?grant_type=password', { email: identifier, password: password.value });
         } else {
+          isUsernameLogin = true;
+          await showUsernameChallenge();
+          if (!challengeToken) {
+            setStatus('Complete the security check before signing in.', true);
+            return;
+          }
           const response = await fetch('/api/auth/username-login', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username: identifier, password: password.value })
+            body: JSON.stringify({ username: identifier, password: password.value, challenge_token: challengeToken })
           });
           result = await response.json().catch(() => ({}));
           if (!response.ok) {
@@ -342,6 +406,7 @@
       password.value = '';
     } catch (error) { setStatus(error.message || 'Authentication failed. Please try again.', true); }
     finally {
+      if (isUsernameLogin) resetUsernameChallenge();
       submitButton.disabled = !authControlsReady();
       modeButton.disabled = !authControlsReady();
     }
@@ -370,6 +435,15 @@
       showSignedIn(session?.user, result.username);
     } catch (error) { setStatus(error.message || 'Could not save your username. Please try again.', true); }
     finally { usernameSubmit.disabled = false; }
+  });
+  email.addEventListener('input', () => {
+    const identifier = email.value.trim();
+    if (currentMode === 'signin' && identifier && !identifier.includes('@')) {
+      showUsernameChallenge().catch(error => setStatus(error.message || 'Could not load the security check.', true));
+    } else {
+      usernameChallenge.hidden = true;
+      resetUsernameChallenge();
+    }
   });
   modeButton.addEventListener('click', () => {
     if (!authControlsReady()) return;

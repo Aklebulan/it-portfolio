@@ -69,12 +69,18 @@
       await rpc('upsert_reminder_push_subscription', { p_endpoint: json.endpoint, p_p256dh: json.keys.p256dh, p_auth_secret: json.keys.auth });
       setStatus('Phone notifications enabled on this device.');
     } catch (error) {
-      // Best effort rollback; a failed network request can still leave an orphaned subscription.
+      let message = error?.message || 'Could not enable phone notifications.';
       if (subscription) {
-        try { await rpc('revoke_reminder_push_subscription', { p_endpoint: subscription.endpoint }); } catch {}
-        try { await subscription.unsubscribe(); } catch {}
+        let revoked = false;
+        try { revoked = (await rpc('revoke_reminder_push_subscription', { p_endpoint: subscription.endpoint })) === true; } catch {}
+        // Keep the browser endpoint unless the authenticated server confirms revocation.
+        if (revoked) {
+          try { await subscription.unsubscribe(); } catch {}
+        } else {
+          message += ' The browser subscription was kept because server revocation could not be confirmed.';
+        }
       }
-      setStatus(error?.message || 'Could not enable phone notifications.', true);
+      setStatus(message, true);
     } finally { busy = false; ui(); }
   }
   async function disable() {
