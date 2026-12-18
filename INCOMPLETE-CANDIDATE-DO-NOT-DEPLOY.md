@@ -1,3 +1,3 @@
-# PUBLICATION AND RELEASE BLOCKED
+# RELEASE BLOCKED: DO NOT DEPLOY
 
-All candidate file contents were uploaded and checked against local commit 23725e528a5cb1c9e61d75be584ad60fd9f3777c. Three shell test scripts lost their executable bits during web upload, so this is not an exact tree match. See docs/steady-tasks-issue-tracker.md for the specific files and outstanding security, migration, staging sign-in, and phone-push checks. Do not deploy until the release gates are cleared.
+The three test-script executable bits were restored in commit f9c005cbff2529dd106cee2d1be7e9e0dc9126b6 and the remote candidate tree was verified against the local candidate. Staging configuration, Redis, migration reconciliation, security, real sign-in and phone-push tests remain open. Do not deploy until release gates are cleared. See docs/steady-tasks-issue-tracker.md.
