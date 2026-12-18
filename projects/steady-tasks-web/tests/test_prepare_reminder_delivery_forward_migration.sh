@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PG_BIN="/usr/lib/postgresql/17/bin"
-BASELINE_COMMIT="912c2d1b37fecc63eb39052fdf3600b02cd7624d"
+BASELINE_BLOB_SHA="885b55c71f9a1e5a535771e4373970a093c352d2"
 MIGRATION="$ROOT/supabase/migrations/202612170001_prepare_reminder_delivery_owner_guard.sql"
 TMP="$(mktemp -d /tmp/prdm.XXXXXX)"
 SOCKET="$TMP/s"
@@ -26,11 +26,12 @@ done
 command -v git >/dev/null
 command -v python3 >/dev/null
 
-git -C "$ROOT" show "${BASELINE_COMMIT}:projects/steady-tasks-web/supabase/migrations/202612140002_phone_web_push.sql" > "$TMP/baseline.sql"
-if ! cmp -s "$TMP/baseline.sql" "$ROOT/supabase/migrations/202612140002_phone_web_push.sql"; then
-  echo 'FAIL: previously applied migration differs from the pinned baseline' >&2
+BASELINE_ACTUAL="$(git -C "$ROOT" hash-object -- supabase/migrations/202612140002_phone_web_push.sql)"
+if [[ "$BASELINE_ACTUAL" != "$BASELINE_BLOB_SHA" ]]; then
+  echo 'FAIL: phone push migration differs from the pinned baseline blob' >&2
   exit 1
 fi
+cp "$ROOT/supabase/migrations/202612140002_phone_web_push.sql" "$TMP/baseline.sql"
 python3 - "$TMP/baseline.sql" <<'PY'
 import hashlib, pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text()
@@ -117,7 +118,9 @@ end
 \$\$;
 SQL
 
-PSQL=("$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -U "$(id -un)" -d postgres)
+BOOTSTRAP=("$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -U "$(id -un)" -d postgres)
+"${BOOTSTRAP[@]}" -c 'DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '\''postgres'\'') THEN CREATE ROLE postgres SUPERUSER LOGIN; END IF; END $$;' >/dev/null
+PSQL=("$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -U postgres -d postgres)
 "${PSQL[@]}" -f "$TMP/upgrade.sql" > "$TMP/test.log"
 UNKNOWN_BEFORE="$("${PSQL[@]}" -At -c "select md5(prosrc) from pg_proc where oid='public.prepare_reminder_delivery(uuid,uuid)'::regprocedure")"
 if "${PSQL[@]}" -f "$MIGRATION" > "$TMP/rejected.log" 2>&1; then
@@ -136,7 +139,7 @@ fi
 
 # Exercise the complete ordered migration chain in a second empty local database.
 "${PSQL[@]}" -c 'create database clean_chain' >/dev/null
-CLEAN=("$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -U "$(id -un)" -d clean_chain)
+CLEAN=("$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -U postgres -d clean_chain)
 "${CLEAN[@]}" -c "create schema auth; create table auth.users(id uuid primary key, email_confirmed_at timestamptz); create function auth.uid() returns uuid language sql stable as \$\$ select null::uuid \$\$;" >/dev/null
 for f in "$ROOT"/supabase/migrations/*.sql; do
   "${CLEAN[@]}" -f "$f" > /dev/null
