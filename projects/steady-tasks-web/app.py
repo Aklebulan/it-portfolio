@@ -185,16 +185,19 @@ def login_ip_trust_config():
     if mode == "socket":
         return mode, None, []
     if mode == "render_cf_connecting_ip":
-        # Render's official hosting guidance identifies CF-Connecting-IP as
-        # the visitor address forwarded by its Cloudflare edge. This mode is
-        # specific to a public Render web service; do not use behind another
-        # proxy or outside Render. Cloudflare replaces this header at ingress.
-        return mode, "CF-Connecting-IP", []
-    if mode != "proxy_header":
+        # The header alone is not proof that a request came through Render's
+        # public Cloudflare edge: private-network requests can bypass that edge
+        # and supply the header themselves. Require an operator-verified peer
+        # allowlist just as for any other reverse proxy.
+        header = "CF-Connecting-IP"
+    elif mode == "proxy_header":
+        header = os.environ.get("LOGIN_TRUSTED_CLIENT_IP_HEADER", "").strip()
+        if not header or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", header):
+            raise ApiError(503, "Username sign-in is not configured yet.")
+    else:
         raise ApiError(503, "Username sign-in is not configured yet.")
-    header = os.environ.get("LOGIN_TRUSTED_CLIENT_IP_HEADER", "").strip()
     cidr_text = os.environ.get("LOGIN_TRUSTED_PROXY_CIDRS", "").strip()
-    if not header or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", header) or not cidr_text:
+    if not cidr_text:
         raise ApiError(503, "Username sign-in is not configured yet.")
     try:
         trusted_networks = [ipaddress.ip_network(item.strip(), strict=False)
@@ -203,15 +206,26 @@ def login_ip_trust_config():
         raise ApiError(503, "Username sign-in is not configured yet.") from None
     if not trusted_networks:
         raise ApiError(503, "Username sign-in is not configured yet.")
+    # A list of narrower networks can still cover an entire address family.
+    for version in (4, 6):
+        family = [network for network in trusted_networks if network.version == version]
+        if any(network.prefixlen == 0 for network in ipaddress.collapse_addresses(family)):
+            raise ApiError(503, "Username sign-in is not configured yet.")
     return mode, header, trusted_networks
+
+
+def canonical_login_ip(address):
+    """Use one identity for IPv4 and its IPv4-mapped IPv6 spelling."""
+    parsed = ipaddress.ip_address(address)
+    return parsed.ipv4_mapped if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped else parsed
 
 
 def trusted_login_client_ip(handler):
     """Resolve source only from the TCP peer or a verified trusted proxy.
 
-    `socket` is correct only when the app is directly exposed. `proxy_header`
-    trusts a configured header only from configured proxy CIDRs; that proxy must
-    overwrite the header with one canonical IP, not append values. Caller-provided
+    `socket` is correct only when the app is directly exposed. Proxy modes trust
+    a selected header only from configured proxy CIDRs; that proxy must overwrite
+    the header with one canonical IP, not append values. Caller-provided
     X-Forwarded-For or other headers are never a fallback.
     """
     mode, header, trusted_networks = login_ip_trust_config()
@@ -219,16 +233,9 @@ def trusted_login_client_ip(handler):
         raise ApiError(503, "Username sign-in is temporarily unavailable.")
     if mode == "socket":
         address = handler.client_address[0]
-    elif mode == "render_cf_connecting_ip":
-        values = handler.headers.get_all(header, [])
-        if len(values) != 1:
-            raise ApiError(503, "Username sign-in is temporarily unavailable.")
-        address = values[0]
-        if not address or address != address.strip() or "," in address:
-            raise ApiError(503, "Username sign-in is temporarily unavailable.")
     else:
         try:
-            peer = ipaddress.ip_address(handler.client_address[0])
+            peer = canonical_login_ip(handler.client_address[0])
         except ValueError:
             raise ApiError(503, "Username sign-in is temporarily unavailable.") from None
         if not any(peer in network for network in trusted_networks):
@@ -244,7 +251,7 @@ def trusted_login_client_ip(handler):
         if not address or address != address.strip() or "," in address:
             raise ApiError(503, "Username sign-in is temporarily unavailable.")
     try:
-        return str(ipaddress.ip_address(address))
+        return str(canonical_login_ip(address))
     except ValueError:
         raise ApiError(503, "Username sign-in is temporarily unavailable.") from None
 
@@ -313,7 +320,7 @@ def distributed_login_rate_limited(username, client_ip):
             or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment):
         raise ApiError(503, "Username sign-in is not configured yet.")
     try:
-        client_ip = str(ipaddress.ip_address(client_ip))
+        client_ip = str(canonical_login_ip(client_ip))
     except ValueError:
         raise ApiError(503, "Username sign-in is temporarily unavailable.") from None
     source_digest = hmac.new(token.encode(), ("source-ip:" + client_ip).encode(), hashlib.sha256).hexdigest()
