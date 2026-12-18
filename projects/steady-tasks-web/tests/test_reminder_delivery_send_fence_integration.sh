@@ -36,10 +36,130 @@ create table auth.users(id uuid primary key,email_confirmed_at timestamptz);
 create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('test.uid',true),'')::uuid $$;
 SQL
 
-for migration in "$ROOT"/supabase/migrations/*.sql; do
-  [[ "$migration" == *202612170004_reminder_age_limit_and_cleanup.sql ]] && continue
+for migration in \
+  "$ROOT"/supabase/migrations/202612120001_tasks.sql \
+  "$ROOT"/supabase/migrations/202612140001_account_usernames.sql \
+  "$ROOT"/supabase/migrations/202612140002_phone_web_push.sql \
+  "$ROOT"/supabase/migrations/202612170001_prepare_reminder_delivery_owner_guard.sql; do
   "${PSQL[@]}" -f "$migration" >/dev/null
 done
+
+# Migration 002 must reject a missing or altered parent CASCADE FK before
+# changing anything. Compare relevant catalog/comment/function state across
+# each expected failure, then restore the disposable fixture to baseline.
+snapshot_002_sql=$(cat <<'SQL'
+select
+  coalesce((select string_agg(c.conname||':'||pg_get_constraintdef(c.oid),';' order by c.conname)
+    from pg_constraint c where c.conrelid='public.reminder_outbox'::regclass
+      and c.conname in ('reminder_outbox_task_id_fkey','reminder_outbox_destination_id_fkey')),'') ||
+  '|table_comment=' || coalesce(obj_description('public.reminder_outbox'::regclass,'pg_class'),'NULL') ||
+  '|state_comment=' || coalesce(col_description('public.reminder_outbox'::regclass,
+    (select attnum from pg_attribute where attrelid='public.reminder_outbox'::regclass and attname='state')),'NULL') ||
+  '|state_check=' || coalesce((select pg_get_constraintdef(oid) from pg_constraint
+    where conrelid='public.reminder_outbox'::regclass and conname='reminder_outbox_state_check'),'NULL') ||
+  '|sending_index=' || (to_regclass('public.reminder_outbox_sending_timeout_idx') is not null)::text ||
+  '|enqueue_source=' || md5(pg_get_functiondef('public.enqueue_due_reminders()'::regprocedure));
+SQL
+)
+"${PSQL[@]}" -c 'alter table public.reminder_outbox drop constraint reminder_outbox_destination_id_fkey' >/dev/null
+state_before=$("${PSQL[@]}" -Atc "$snapshot_002_sql")
+if "${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170002_reminder_delivery_send_fence.sql" >"$TMP/missing-fk.log" 2>&1; then
+  echo 'FAIL: send-fence migration accepted a missing parent FK' >&2; exit 1
+fi
+if ! grep -Fq 'outbox deletion constraints must be the validated task/subscription CASCADE pair' "$TMP/missing-fk.log"; then
+  echo 'FAIL: missing FK was rejected for an unexpected reason' >&2; cat "$TMP/missing-fk.log" >&2; exit 1
+fi
+state_after=$("${PSQL[@]}" -Atc "$snapshot_002_sql")
+if [[ "$state_after" != "$state_before" ]]; then
+  echo 'FAIL: rejected missing-FK migration changed schema/function state' >&2; exit 1
+fi
+"${PSQL[@]}" -c 'alter table public.reminder_outbox add constraint reminder_outbox_destination_id_fkey foreign key(destination_id) references public.reminder_push_subscriptions(id) on delete cascade' >/dev/null
+"${PSQL[@]}" <<'SQL'
+alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey;
+alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey
+  foreign key(task_id) references public.tasks(id) on delete restrict;
+SQL
+state_before=$("${PSQL[@]}" -Atc "$snapshot_002_sql")
+if "${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170002_reminder_delivery_send_fence.sql" >"$TMP/non-cascade-fk.log" 2>&1; then
+  echo 'FAIL: send-fence migration accepted a non-cascading parent FK' >&2; exit 1
+fi
+if ! grep -Fq 'outbox deletion constraints must be the validated task/subscription CASCADE pair' "$TMP/non-cascade-fk.log"; then
+  echo 'FAIL: non-cascading FK was rejected for an unexpected reason' >&2; cat "$TMP/non-cascade-fk.log" >&2; exit 1
+fi
+state_after=$("${PSQL[@]}" -Atc "$snapshot_002_sql")
+if [[ "$state_after" != "$state_before" ]]; then
+  echo 'FAIL: rejected non-cascading-FK migration changed schema/function state' >&2; exit 1
+fi
+"${PSQL[@]}" <<'SQL'
+alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey;
+alter table public.reminder_outbox add constraint reminder_outbox_task_id_fkey
+  foreign key(task_id) references public.tasks(id) on delete cascade;
+SQL
+"${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170002_reminder_delivery_send_fence.sql" >/dev/null
+if [[ "$("${PSQL[@]}" -Atc "select count(*) from pg_constraint where conrelid='public.reminder_outbox'::regclass and contype='f' and convalidated and confdeltype='c' and ((conname='reminder_outbox_task_id_fkey' and confrelid='public.tasks'::regclass) or (conname='reminder_outbox_destination_id_fkey' and confrelid='public.reminder_push_subscriptions'::regclass))")" != 2 ]]; then
+  echo 'FAIL: migration 002 did not retain both validated parent CASCADE FKs' >&2; exit 1
+fi
+"${PSQL[@]}" -f "$ROOT/supabase/migrations/202612180001_account_usernames_service_role_select.sql" >/dev/null
+# Simulate controlled FK schema drift so migration 003's fail-closed orphan
+# and ordinary-cleanup paths can be exercised despite 002 preserving cascades.
+"${PSQL[@]}" -c 'alter table public.reminder_outbox drop constraint reminder_outbox_task_id_fkey; alter table public.reminder_outbox drop constraint reminder_outbox_destination_id_fkey' >/dev/null
+# Migration 003 must fail closed rather than silently discarding an orphaned
+# sending/uncertain fence, and its transaction must roll back all DDL. Ordinary
+# orphaned records are still removed under the approved parent-deletion policy.
+"${PSQL[@]}" <<'SQL'
+insert into public.reminder_outbox(task_id,scheduled_deadline,destination_id,state,lease_token,lease_expires_at) values
+ ('70000000-0000-0000-0000-000000000001',clock_timestamp()-interval '1 day','71000000-0000-0000-0000-000000000001','sending','72000000-0000-0000-0000-000000000001',clock_timestamp()+interval '5 minutes'),
+ ('70000000-0000-0000-0000-000000000002',clock_timestamp()-interval '1 day','71000000-0000-0000-0000-000000000002','uncertain','72000000-0000-0000-0000-000000000002',clock_timestamp()+interval '5 minutes'),
+ ('70000000-0000-0000-0000-000000000003',clock_timestamp()-interval '1 day','71000000-0000-0000-0000-000000000003','suppressed',null,null);
+SQL
+if "${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170003_reminder_delivery_retention_compaction.sql" >"$TMP/unresolved-orphans.log" 2>&1; then
+  echo 'FAIL: retention migration silently discarded unresolved orphan fences' >&2; exit 1
+fi
+if ! grep -Fq 'unresolved sending/uncertain orphan rows require explicit provider-outcome and privacy resolution' "$TMP/unresolved-orphans.log"; then
+  echo 'FAIL: unresolved orphan rows rejected for an unexpected reason' >&2; cat "$TMP/unresolved-orphans.log" >&2; exit 1
+fi
+if [[ "$("${PSQL[@]}" -Atc "select count(*) from public.reminder_outbox where task_id in ('70000000-0000-0000-0000-000000000001','70000000-0000-0000-0000-000000000002','70000000-0000-0000-0000-000000000003')")" != 3 ]] \
+  || [[ "$("${PSQL[@]}" -Atc "select count(*) from pg_constraint where conrelid='public.reminder_outbox'::regclass and contype='f' and conkey && (select array_agg(attnum::smallint) from pg_attribute where attrelid='public.reminder_outbox'::regclass and attname in ('task_id','destination_id'))")" != 0 ]] \
+  || [[ "$("${PSQL[@]}" -Atc "select to_regclass('public.reminder_outbox_compact_terminal_metadata') is not null")" != f ]]; then
+  echo 'FAIL: rejected retention migration changed rows or partially installed schema' >&2; exit 1
+fi
+"${PSQL[@]}" -c "delete from public.reminder_outbox where task_id in ('70000000-0000-0000-0000-000000000001','70000000-0000-0000-0000-000000000002')" >/dev/null
+# Hold a parent-table writer lock: migration 003 must wait for that transaction,
+# then complete the cleanup/constraint restoration in one transaction.
+PGAPPNAME=retention_migration_lock_holder "${PSQL[@]}" <<'SQL' >"$TMP/migration-lock-holder.log" 2>&1 &
+BEGIN;
+LOCK TABLE public.tasks IN ROW EXCLUSIVE MODE;
+SELECT pg_sleep(3);
+COMMIT;
+SQL
+migration_lock_pid=$!
+lock_holder_ready=0
+for _ in $(seq 1 100); do
+  if [[ "$("${PSQL[@]}" -Atc "select count(*) from pg_stat_activity where application_name='retention_migration_lock_holder' and wait_event='PgSleep'")" == 1 ]]; then lock_holder_ready=1; break; fi
+  sleep 0.03
+done
+if [[ "$lock_holder_ready" != 1 ]]; then
+  wait "$migration_lock_pid" || true
+  echo 'FAIL: migration lock fixture did not acquire its parent lock' >&2
+  cat "$TMP/migration-lock-holder.log" >&2
+  "${PSQL[@]}" -c "select application_name,state,wait_event_type,wait_event,left(query,120) from pg_stat_activity where application_name like 'retention_migration_%'" >&2 || true
+  exit 1
+fi
+PGAPPNAME=retention_migration_under_test "${PSQL[@]}" -f "$ROOT/supabase/migrations/202612170003_reminder_delivery_retention_compaction.sql" >"$TMP/migration-lock.log" 2>&1 &
+migration_pid=$!
+migration_waiting=0
+for _ in $(seq 1 100); do
+  if [[ "$("${PSQL[@]}" -Atc "select count(*) from pg_stat_activity where application_name='retention_migration_under_test' and wait_event_type='Lock'")" == 1 ]]; then migration_waiting=1; break; fi
+  if ! kill -0 "$migration_pid" 2>/dev/null; then break; fi
+  sleep 0.03
+done
+if [[ "$migration_waiting" != 1 ]]; then wait "$migration_lock_pid" || true; wait "$migration_pid" || true; echo 'FAIL: retention migration did not serialize on parent locks' >&2; cat "$TMP/migration-lock.log" >&2; exit 1; fi
+wait "$migration_lock_pid"
+if ! wait "$migration_pid"; then cat "$TMP/migration-lock.log" >&2; echo 'FAIL: retention migration failed after writer drained' >&2; exit 1; fi
+if [[ "$("${PSQL[@]}" -Atc "select count(*) from public.reminder_outbox where task_id='70000000-0000-0000-0000-000000000003'")" != 0 ]]; then
+  echo 'FAIL: ordinary orphan row was not removed under approved privacy policy' >&2; exit 1
+fi
+echo 'PASS: unresolved orphan fences abort with full rollback; migration locks parent/outbox tables; ordinary orphans are privacy-cleaned.'
 # Unknown pre-existing cleanup routine with a browser-role grant must be
 # rejected before CREATE OR REPLACE can preserve that grant.
 "${PSQL[@]}" <<'SQL'
